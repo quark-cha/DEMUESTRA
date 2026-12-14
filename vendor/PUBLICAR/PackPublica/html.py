@@ -9,9 +9,15 @@ class Html(Publicacion):
 
     def docx(self):
         """Genera un objeto Docx a partir del HTML actual."""
-        return Docx(self.contenido, self.documento)
+        result = Docx(self.contenido, self.documento)
+        result.origen = self.origen
+        result.forzado = self._forced()
+        return result
 
     def pdf(self, page_size="6x9"):
         """Genera un objeto Pdf a partir del HTML actual."""
-        return Pdf(self.contenido, self.documento, page_size=page_size)
+        result = Pdf(self.contenido, self.documento, page_size=page_size)
+        result.origen = self.origen
+        result.forzado = self._forced()
+        return result
 

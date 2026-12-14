@@ -40,15 +40,29 @@ run(_, 40) :-
     writeln('USO: swipl -q -s audita_md.pl -- archivo.md'),
     writeln('RESULTADO PROLOG MD: ERROR_PROPIO_DEL_AUDITOR').
 
-parse_lines([], _, _, _).
-parse_lines([Line|Rest], Number, Current0, InMath0) :-
+% Cada declaracion conserva sus subsecciones; un encabezado del mismo nivel
+% o superior cierra su alcance. Los anexos no reescriben la regla anterior.
+parse_lines(Lines, Number, Current, InMath) :-
+    parse_scoped_lines(Lines, Number, Current, InMath, 0, 0).
+
+parse_scoped_lines([], _, _, _, _, _).
+parse_scoped_lines([Line|Rest], Number, Current0, InMath0, Heading0, Scope0) :-
     normalize_line(Line, Normalized),
-    update_current(Normalized, Number, Current0, Current1),
+    heading_scope(Normalized, Current0, Heading0, Scope0, Scoped, Heading1, Scope1),
+    update_current(Normalized, Number, Scoped, Current1),
+    ( Current1 \== Scoped -> Scope2 = Heading1 ; Scope2 = Scope1 ),
     record_dependencies(Normalized, Number, Current1),
     record_proof_references(Normalized, Number, Current1),
     record_formula(Line, Number, Current1, InMath0, InMath1),
     Next is Number + 1,
-    parse_lines(Rest, Next, Current1, InMath1).
+    parse_scoped_lines(Rest, Next, Current1, InMath1, Heading1, Scope2).
+
+heading_scope(Line, Current, _, Scope, Scoped, Level, NextScope) :-
+    re_matchsub("^\\s*(?<marks>#{1,6})\\s+", Line, Match, []), !,
+    string_length(Match.marks, Level),
+    ( Level =< Scope -> Scoped = none, NextScope = 0
+    ; Scoped = Current, NextScope = Scope ).
+heading_scope(_, Current, Heading, Scope, Current, Heading, Scope).
 
 update_current(Line, Number, _, Node) :-
     declaration_node(Line, Node), !,

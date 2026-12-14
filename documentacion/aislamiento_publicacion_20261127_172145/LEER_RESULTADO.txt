@@ -1,0 +1,15 @@
+PUBLICACIÓN Y VERIFICACIÓN INDEPENDIENTES
+Autor: Víctor Estrada Díaz. https://estradad.es/
+
+Las exportaciones de logs no se descubren como fuentes complementarias activas.
+El catálogo real ES_52 valida cinco complementarios y diez enlaces recíprocos.
+Los errores editoriales quedan registrados por proyecto. El lote sigue con los demás y excluye de publicación el dossier fallido.
+18 pruebas específicas correctas. Suite ampliada: 45 ejecutadas, 4 errores de consistencia editorial reproducidos también con el código anterior.
+La ejecución exclusiva ES_46_RV6 mediante publica.py ha completado todas las etapas locales, sin ninguna aparición de ES_52 en el registro.
+Lean compila; 61 resultados aceptados, ninguno perdido. Pendientes: ['P_ExclusionRhoEta', 'T_RIEMANN']. Verificación global: False.
+Fuentes MD sin cambios. Sin publicación remota.
+
+Desde DEMUESTRA, para publicar únicamente ES_46_RV6:
+python publica.py forzado=ES_46_RV6 --solo-proyecto
+
+Textos CC BY-NC-SA 4.0; código HL3; condiciones éticas: https://estradad.es/licencia.php

@@ -95,7 +95,7 @@ class IndicesTests(unittest.TestCase):
     def test_es46_executable_code_unchanged(self):
         backup = ROOT / "documentacion/ES_52/respaldos/traductor_indices_20261008"
         old = load_vendor("_demuestra_antes_indices", backup)
-        source = ROOT / "Proyectos/ES_46_RV6/ES_46_RV6.md"
+        source = ROOT / "documentacion/ES_46_RV6/no_regresion/fuentes/ES_46_RV6.md"
         original = source.read_bytes()
         results = []
         for vendor in (old, pack):

@@ -38,6 +38,10 @@ class FormalRoleClassifier:
 
     def classify(self, node):
         formulas = tuple(node.formulas)
+        if node.kind == "concept":
+            # Explanatory headings preserve formulas without turning their
+            # first assertion into an assumption for unrelated theorems.
+            return ClassifiedNode(node, (), (), formulas)
         if node.kind in self.DEFINITIONS:
             if not formulas:
                 return ClassifiedNode(node, (), (), ())
@@ -250,7 +254,7 @@ class FormalRoleClassifier:
     def _is_prop_shape(self, node):
         if node.kind == "tuple" and node.children:
             return all(self._is_prop_shape(child) for child in node.children)
-        return node.kind in {"quantifier", "limit"} or (
+        return node.kind in {"quantifier", "limit", "converges"} or (
             node.kind == "binary" and node.value in {
                 "EQ", "NE", "LT", "LE", "GT", "GE", "IN", "NOTIN",
                 "SUBSET", "SUBSETEQ", "CONG", "AND", "OR", "IMPLIES", "IFF", "COLON",

@@ -11,6 +11,78 @@ class FormalSemanticError(ValueError):
     pass
 
 
+def bind_nested_sequence_limits(node):
+    """Represent a limit used as a term by its value AND convergence.
+
+    No default limit or summability is assumed. Bind at the atomic relation,
+    preserving the surrounding implication/negation/quantifier scope.
+    """
+    if node.kind != 'binary' or node.value not in {'EQ', 'NE', 'LT', 'LE', 'GT', 'GE'}:
+        return node
+    names = set()
+    def collect(value):
+        if value.kind == 'identifier':
+            names.add(value.value)
+        for child in value.children:
+            collect(child)
+    collect(node)
+    limits = []
+    def replace(value):
+        if value.kind == 'sequence_limit':
+            index = len(limits)
+            name = f'formalLimitValue{index}'
+            while name in names:
+                index += 1
+                name = f'formalLimitValue{index}'
+            names.add(name)
+            identifier = Ast('identifier', name)
+            limits.append((value, identifier))
+            return identifier
+        return Ast(value.kind, value.value, tuple(replace(child) for child in value.children))
+    result = replace(node)
+    for sequence, identifier in reversed(limits):
+        result = Ast('limit_binding', None, (sequence, identifier, result))
+    return result if limits else node
+
+
+def infinite_endpoint(node):
+    if node.kind == 'constant' and node.value == 'INFINITY':
+        return 1
+    if node.kind == 'unary' and node.value == 'NEG' and infinite_endpoint(node.children[0]) == 1:
+        return -1
+    return 0
+
+
+def type_components(value):
+    """Split a constructed type without splitting its nested arguments."""
+    body = value[value.index('[') + 1:-1]
+    parts, start, depth = [], 0, 0
+    for index, char in enumerate(body):
+        if char == '[':
+            depth += 1
+        elif char == ']':
+            depth -= 1
+        elif char == ',' and depth == 0:
+            parts.append(body[start:index].strip())
+            start = index + 1
+    parts.append(body[start:].strip())
+    return tuple(parts)
+
+
+def can_widen_type(actual, expected):
+    """Only lossless numeric widening, including components of tuples."""
+    if actual == expected:
+        return True
+    order = ('Nat', 'Int', 'Real', 'Complex')
+    if actual in order and expected in order:
+        return order.index(actual) <= order.index(expected)
+    for constructor in ('Tuple[', 'Conditioned['):
+        if actual.startswith(constructor) and expected.startswith(constructor):
+            left, right = type_components(actual), type_components(expected)
+            return len(left) == len(right) and all(can_widen_type(a, b) for a, b in zip(left, right))
+    return False
+
+
 @dataclass(frozen=True)
 class FunctionType:
     arguments: tuple[str, ...]
@@ -67,6 +139,25 @@ class SemanticAnalyzer:
         return inferred
 
     def _infer(self, node, symbols):
+        lowered = bind_nested_sequence_limits(node)
+        if lowered is not node:
+            return self._infer(lowered, symbols)
+        if node.kind == 'limit_binding':
+            sequence, value, proposition = node.children
+            variable, target, expression = sequence.children
+            if variable.kind != 'identifier':
+                self._fail('la variable de limite debe ser un identificador')
+            child = symbols.child()
+            child.values[variable.value] = symbols.values.get(variable.value, 'Real')
+            self._infer(target, symbols)
+            result_type = self._infer(expression, child)
+            if result_type not in self.NUMERIC:
+                self._fail('el limite como valor requiere un cuerpo numerico tipado')
+            child = symbols.child()
+            child.values[value.value] = result_type
+            if self._infer(proposition, child) != 'Prop':
+                self._fail('la relacion que contiene el limite debe ser Prop')
+            return 'Prop'
         if node.kind == "number":
             return "Nat"
         if node.kind == "identifier":
@@ -126,7 +217,7 @@ class SemanticAnalyzer:
             return "Prop"
         if node.kind == "assertion":
             subject_type = self._infer(node.children[0], symbols)
-            if subject_type == "Prop":
+            if subject_type == "Prop" and not str(node.value).startswith("description_"):
                 return "Prop"
             name = "Assertion_" + str(node.value)
             signature = symbols.functions.get(name)
@@ -165,6 +256,11 @@ class SemanticAnalyzer:
             exponent = self._infer(node.children[1], symbols)
             if base.startswith("Set[") and exponent == "Sign":
                 return base
+            if base.startswith("Set["):
+                if exponent != 'Nat':
+                    self._fail('la longitud de una potencia cartesiana debe ser natural')
+                return 'Set[List[' + base[4:-1] + ']]'
+
             if base not in self.NUMERIC or exponent not in self.NUMERIC:
                 self._fail(f"potencia incompatible: base {base}, exponente {exponent}")
             if exponent not in {"Nat", "Int"}:
@@ -181,7 +277,10 @@ class SemanticAnalyzer:
         if node.kind == "tuple":
             return "Tuple[" + ",".join(self._infer(child, symbols) for child in node.children) + "]"
         if node.kind == "interval":
-            endpoint_types = [self._infer(child, symbols) for child in node.children]
+            endpoint_types = [self._infer(child, symbols) for child in node.children
+                              if not infinite_endpoint(child)]
+            if not endpoint_types:
+                return 'Set[Real]'
             if not endpoint_types or any(item not in self.ORDERED for item in endpoint_types):
                 self._fail("los extremos de un intervalo deben tener tipos ordenados")
             result = endpoint_types[0]
@@ -276,6 +375,21 @@ class SemanticAnalyzer:
         self._fail(f"nodo AST no soportado: {node.kind}")
 
     def _infer_call(self, name, arguments, symbols):
+        if name == "Laplace":
+            if len(arguments) != 3 or arguments[1].kind != "identifier":
+                self._fail("Laplace requiere expresion, variable real simple y parametro real")
+            variable = arguments[1].value
+            child = symbols.child()
+            child.values[variable] = "Real"
+            integrand_type = self._infer(arguments[0], child)
+            parameter_type = self._infer(arguments[2], symbols)
+            if not can_widen_type(integrand_type, "Real") or not can_widen_type(parameter_type, "Real"):
+                self._fail("Laplace real requiere integrando y parametro reales; el caso complejo necesita su modelo propio")
+            return "Real"
+        if name == "sqrt" and len(arguments) == 1:
+            operand = self._infer(arguments[0], symbols)
+            if can_widen_type(operand, "Real"):
+                return "Real"
         if name == "dist":
             if len(arguments) != 2:
                 self._fail("dist requiere un punto y un punto o conjunto")
@@ -305,10 +419,7 @@ class SemanticAnalyzer:
             )
         for child, expected in zip(arguments, signature.arguments):
             actual = self._infer(child, symbols)
-            widening = ((expected == "Int" and actual == "Nat") or
-                        (expected == "Real" and actual in {"Nat", "Int"}) or
-                        (expected == "Complex" and actual in {"Nat", "Int", "Real"}))
-            if actual != expected and not widening:
+            if not can_widen_type(actual, expected):
                 self._fail(f"argumento de {name}: se esperaba {expected}, se obtuvo {actual}")
         return signature.result
 
@@ -350,7 +461,9 @@ class SemanticAnalyzer:
     def _infer_binary(self, node, symbols):
         operator = node.value
         if operator == "GIVEN":
-            self._fail("LIMITACION_DEL_TRADUCTOR: falta el modelo tipado de probabilidad condicionada; no es una multiplicacion")
+            value = self._infer(node.children[0], symbols)
+            condition = self._infer(node.children[1], symbols)
+            return f"Conditioned[{value},{condition}]"
         if operator == "COLON":
             return "Declaration"
         if operator == "CONTEXT":
@@ -399,6 +512,10 @@ class SemanticAnalyzer:
             return left
         if operator in {"PLUS", "MINUS", "PM", "MUL", "DIV"}:
             if left not in self.NUMERIC or right not in self.NUMERIC:
+                def contains_text(value):
+                    return value.kind == 'text' or any(contains_text(child) for child in value.children if isinstance(child, Ast))
+                if operator == 'MUL' and contains_text(node):
+                    self._fail('LIMITACION_DEL_TRADUCTOR: texto intercalado con una expresion matematica; no debe interpretarse como multiplicacion. Falta representar fielmente esta descripcion; no se modifica el Markdown ni se emite una prueba sustituta.')
                 self._fail(f"{operator} requiere operandos numericos; obtuvo {left} y {right}")
             return self._promote(left, right, division=operator == "DIV")
         self._fail(f"operador no soportado: {operator}")
@@ -457,6 +574,31 @@ class LeanExpressionEmitter:
         return f"Transforms_{clean(left_type)}_to_{clean(right_type)}"
 
     def emit(self, node):
+        lowered = bind_nested_sequence_limits(node)
+        if lowered is not node:
+            return self.emit(lowered)
+        if node.kind == 'limit_binding':
+            sequence, value, proposition = node.children
+            variable, target, expression = sequence.children
+            old_bound, old_types = self.bound.copy(), self.bound_types.copy()
+            self.bound.add(variable.value)
+            self.bound_types[variable.value] = (self.symbols.values.get(variable.value, 'Real')
+                                               if self.symbols else 'Real')
+            try:
+                result_type = self._emit_type(expression)
+            finally:
+                self.bound, self.bound_types = old_bound, old_types
+            old_bound, old_types = self.bound.copy(), self.bound_types.copy()
+            self.bound.add(value.value)
+            self.bound_types[value.value] = result_type
+            try:
+                convergence = self.emit(Ast('converges', None,
+                    (variable, target, expression, value)))
+                relation = self.emit(proposition)
+            finally:
+                self.bound, self.bound_types = old_bound, old_types
+            return (f'(∃ {self._lean_name(value.value)} : {self.TYPES.get(result_type, result_type)}, '
+                    f'({convergence}) ∧ ({relation}))')
         if node.kind == "number":
             return str(node.value)
         if node.kind == "identifier":
@@ -560,7 +702,8 @@ class LeanExpressionEmitter:
         if node.kind == "text":
             return self._resolve(self._lean_name("Text_" + node.value))
         if node.kind == "assertion":
-            if self._emit_type(node.children[0]) == "Prop":
+            if (self._emit_type(node.children[0]) == "Prop"
+                    and not str(node.value).startswith("description_")):
                 return self.emit(node.children[0])
             name = "Assertion_" + str(node.value)
             return f"{self._resolve(name, 1)} ({self.emit(node.children[0])})"
@@ -590,8 +733,15 @@ class LeanExpressionEmitter:
                     return f"{{x : {lean_type} | 0 < x}}"
             if self.symbols:
                 analyzer = SemanticAnalyzer(self.symbols)
-                exponent_type = analyzer.analyze(node.children[1])
-                result_type = analyzer.analyze(node)
+                base_type = self._emit_type(node.children[0])
+                if base_type.startswith('Set['):
+                    element = base_type[4:-1]
+                    lean_element = self.TYPES.get(element, element)
+                    domain = self.emit(node.children[0])
+                    length = self.emit(node.children[1])
+                    return f'({{xs : List {lean_element} | xs.length = {length} ∧ ∀ x ∈ xs, x ∈ ({domain} : Set {lean_element})}})'
+                exponent_type = self._emit_type(node.children[1])
+                result_type = self._emit_type(node)
                 if exponent_type not in {"Nat", "Int"}:
                     if result_type == "Complex":
                         return (
@@ -604,7 +754,10 @@ class LeanExpressionEmitter:
                         f"({self._as_real(node.children[0])}) "
                         f"({self._as_real(node.children[1])})"
                     )
-            return f"{self._parenthesize(node.children[0])} ^ {self._parenthesize(node.children[1])}"
+            base = self._parenthesize(node.children[0])
+            if node.children[0].kind == "unary":
+                base = "(" + self.emit(node.children[0]) + ")"
+            return f"{base} ^ {self._parenthesize(node.children[1])}"
         if node.kind == "apply":
             symbolic = self._symbolic_name(node.children[0])
             if symbolic in {"Re", "Im", "abs", "norm", "dist"}:
@@ -615,6 +768,18 @@ class LeanExpressionEmitter:
         if node.kind == "tuple":
             return "(" + ", ".join(self.emit(child) for child in node.children) + ")"
         if node.kind == "interval":
+            lower, upper = node.children
+            lower_infinite, upper_infinite = infinite_endpoint(lower), infinite_endpoint(upper)
+            if lower_infinite == 1 or upper_infinite == -1:
+                raise FormalSemanticError('extremos infinitos invertidos en un intervalo')
+            if lower_infinite and upper_infinite:
+                return 'Set.univ'
+            if upper_infinite:
+                constructor = 'Ioi' if node.value in {'Ioc', 'Ioo'} else 'Ici'
+                return f'Set.{constructor} {self._parenthesize(lower)}'
+            if lower_infinite:
+                constructor = 'Iio' if node.value in {'Ico', 'Ioo'} else 'Iic'
+                return f'Set.{constructor} {self._parenthesize(upper)}'
             left, right = (self._parenthesize(child) for child in node.children)
             constructor = {"Ioc": "Ioc", "Ico": "Ico"}.get(node.value, "Icc")
             return f"Set.{constructor} {left} {right}"
@@ -659,8 +824,6 @@ class LeanExpressionEmitter:
             )
         if node.kind == "converges":
             variable, target, expression, result = node.children
-            if target.kind != "constant" or target.value != "INFINITY":
-                raise FormalSemanticError("solo se emiten limites de sucesiones hacia infinito")
             variable_name = variable.value
             lean_variable = self._lean_name(variable_name)
             variable_type = "Real"
@@ -676,9 +839,28 @@ class LeanExpressionEmitter:
                 self.bound_types.pop(variable_name, None)
             return (
                 f"Filter.Tendsto (fun {lean_variable} : {lean_type} => {body}) "
-                f"Filter.atTop (nhds ({self.emit(result)}))"
+                f"{'Filter.atTop' if target.kind == 'constant' and target.value == 'INFINITY' else '(nhds ('+self.emit(target)+'))'} (nhds ({self.emit(result)}))"
             )
         if node.kind == "call":
+            if node.value == "Laplace":
+                expression, variable, parameter = node.children
+                name = variable.value
+                old_bound = name in self.bound
+                old_type = self.bound_types.get(name)
+                self.bound.add(name)
+                self.bound_types[name] = "Real"
+                try:
+                    body = self.emit(expression)
+                finally:
+                    if not old_bound:
+                        self.bound.discard(name)
+                        self.bound_types.pop(name, None)
+                    else:
+                        self.bound_types[name] = old_type
+                rate = self.emit(parameter)
+                bound = self._lean_name(name)
+                return (f"(∫ {bound} : ℝ in Set.Ioi 0, "
+                        f"({body}) * Real.exp (-(({rate}) * {bound})))")
             if node.value == "dist":
                 return self._emit_distance(node)
             if node.value == "norm":
@@ -690,10 +872,16 @@ class LeanExpressionEmitter:
                 if operand_type == "Complex":
                     return f"norm {self._parenthesize(node.children[0])}"
             builtins = {"Re": "Complex.re", "Im": "Complex.im", "abs": "abs"}
+            if node.value == "sqrt" and self._emit_type(node.children[0]) in {"Nat", "Int", "Real"}:
+                builtins["sqrt"] = "Real.sqrt"
             name = builtins.get(node.value, node.value)
             if node.value not in builtins:
                 name = self._resolve(name, len(node.children))
-            args = " ".join(self._parenthesize(child) for child in node.children)
+            signature = self.symbols.functions.get(node.value) if self.symbols else None
+            expected = signature.arguments if signature and signature.arguments != ("...",) else ()
+            args = " ".join(self._typed_argument(child, expected[index])
+                            if index < len(expected) else self._parenthesize(child)
+                            for index, child in enumerate(node.children))
             return f"{name} {args}".rstrip()
         if node.kind == "unary":
             if node.value == "PM":
@@ -701,6 +889,10 @@ class LeanExpressionEmitter:
             operator = "¬" if node.value == "NOT" else "-"
             return f"{operator}{self._parenthesize(node.children[0])}"
         if node.kind == "binary":
+            if node.value == "GIVEN":
+                # Keep value/event and condition distinct. No multiplication,
+                # independence assumption or probability law is introduced.
+                return f"ConditionedValue.mk ({self.emit(node.children[0])}) ({self.emit(node.children[1])})"
             if node.value == "CONG":
                 left = self.emit(node.children[0])
                 right = self.emit(node.children[1])
@@ -731,6 +923,16 @@ class LeanExpressionEmitter:
                     f"{self._parenthesize(node.children[1])}"
                 )
             if node.value in {"IN", "NOTIN"}:
+                element, domain = node.children
+                if domain.kind == "set" and domain.children and self.symbols:
+                    types = [self._emit_type(element), *(self._emit_type(child) for child in domain.children)]
+                    if all(kind in SemanticAnalyzer.NUMERIC for kind in types):
+                        common = types[0]
+                        for kind in types[1:]:
+                            common = SemanticAnalyzer._promote(common, kind)
+                        members = ", ".join(self._typed_argument(child, common) for child in domain.children)
+                        return (f"{self._typed_argument(element, common)} {self.BINARY[node.value]} "
+                                f"({{{members}}} : Set {self.TYPES[common]})")
                 domain_name = self._symbolic_name(node.children[1])
                 if self.symbols and domain_name in self.symbols.domains:
                     operator = self.BINARY[node.value]
@@ -799,6 +1001,8 @@ class LeanExpressionEmitter:
         target = self._emit_type(parent)
         lean_target = {"Int": "ℤ", "Real": "ℝ", "Complex": "ℂ"}.get(target)
         if lean_target and child_type in {"Nat", "Int", "Real"} and child_type != target:
+            if child_type == "Real" and target == "Complex" and child.kind not in {"identifier", "number"}:
+                return f"(({value} : ℝ) : ℂ)"
             return f"({value} : {lean_target})"
         return value
 
@@ -824,9 +1028,15 @@ class LeanExpressionEmitter:
                 child_types = [self._emit_type(child) for child in node.children]
                 if lean_target:
                     if child_types[0] != target and child_types[0] in {"Nat", "Int", "Real"}:
-                        lefts = [f"({value} : {lean_target})" for value in lefts]
+                        if child_types[0] == "Real" and target == "Complex" and node.children[0].kind not in {"identifier", "number"}:
+                            lefts = [f"(({value} : ℝ) : ℂ)" for value in lefts]
+                        else:
+                            lefts = [f"({value} : {lean_target})" for value in lefts]
                     if child_types[1] != target and child_types[1] in {"Nat", "Int", "Real"}:
-                        rights = [f"({value} : {lean_target})" for value in rights]
+                        if child_types[1] == "Real" and target == "Complex" and node.children[1].kind not in {"identifier", "number"}:
+                            rights = [f"(({value} : ℝ) : ℂ)" for value in rights]
+                        else:
+                            rights = [f"({value} : {lean_target})" for value in rights]
             return [f"({left} {operator} {right})" for left in lefts for right in rights for operator in operators]
         return [self.emit(node)]
 
@@ -845,8 +1055,34 @@ class LeanExpressionEmitter:
             return value
         node_type = self._emit_type(node)
         if node_type in {"Nat", "Int", "Real"}:
+            if node.kind not in {"identifier", "number"}:
+                source_type=self.TYPES[node_type]
+                return f"(({value} : {source_type}) : ℂ)"
             return f"({value} : ℂ)"
         return value
+
+    def _typed_argument(self, node, expected):
+        actual = self._emit_type(node)
+        if actual == expected or not can_widen_type(actual, expected):
+            return self._parenthesize(node)
+        def coerce(value, source_type, target_type):
+            if source_type == target_type:
+                return value
+            if source_type.startswith('Tuple[') and target_type.startswith('Tuple['):
+                sources, targets = type_components(source_type), type_components(target_type)
+                parts = []
+                for index, (source, target) in enumerate(zip(sources, targets)):
+                    projection = '.2' * index + ('.1' if index < len(sources) - 1 else '')
+                    parts.append(coerce(f'({value}){projection}', source, target))
+                return '(' + ', '.join(parts) + ')'
+            if source_type.startswith('Conditioned[') and target_type.startswith('Conditioned['):
+                sources, targets = type_components(source_type), type_components(target_type)
+                value_part = coerce(f'({value}).value', sources[0], targets[0])
+                condition_part = coerce(f'({value}).condition', sources[1], targets[1])
+                return f'(ConditionedValue.mk ({value_part}) ({condition_part}))'
+            lean_type = self.TYPES.get(target_type, target_type)
+            return f'(({value}) : {lean_type})'
+        return '(' + coerce(self.emit(node), actual, expected) + ')'
 
     def _emit_type(self, node):
         if node.kind == "identifier" and node.value in self.bound:

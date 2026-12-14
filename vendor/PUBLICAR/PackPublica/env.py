@@ -1,8 +1,10 @@
+from .logging import detail_print as print
 import os
 import sys
 import re
 import requests
 from pathlib import Path
+from .modo_local import es_modo_local
 
 class ENV:
     def __init__(self, env_filename=None):
@@ -21,6 +23,17 @@ class ENV:
         self._loaded = False
         self._idioma = None
         self.licencia = None  # <--- AQUÍ SE GUARDARÁ LA LICENCIA AUTOMÁTICAMENTE
+
+        # La construccion local no necesita credenciales ni consultas remotas.
+        # No abrir .env, pedir secretos ni descargar la licencia al importar.
+        if es_modo_local():
+            self._env_path = None
+            self._idioma = os.environ.get("PUBLICAR_LANGUAGE", "es")
+            self._vars = {key: os.environ[key] for key in (
+                "AUTHOR_NAME", "AUTHOR_ORCID", "AUTHOR_AFFILIATION",
+                "AUTHOR_CONFLICT_OF_INTEREST") if key in os.environ}
+            self._loaded = True
+            return
 
         # Si se pasa un nombre concreto, usarlo
         if env_filename:
@@ -67,6 +80,8 @@ class ENV:
         Llama a la URL con el idioma detectado y devuelve el texto.
         Si falla, devuelve None y muestra un aviso.
         """
+        if es_modo_local():
+            return None
         idioma = self._idioma or "es"
         url = "https://estradad.es/licencia.php"
 
@@ -135,6 +150,8 @@ class ENV:
 
     def require(self, *keys):
         missing = [k for k in keys if k not in self._vars]
+        if missing and es_modo_local():
+            raise RuntimeError("El modo local no solicita credenciales. Desactive la publicacion remota.")
         if missing:
             self._show_manual_update_instructions(missing)
             respuesta = input("\n¿Deseas añadirlas automáticamente ahora? (S/n): ").strip().lower()
@@ -154,6 +171,7 @@ class ENV:
         return True
 
     def _show_manual_instructions(self):
+        from builtins import print  # Instrucciones y preguntas de configuración interactiva.
         print("\n" + "="*70)
         print("📁 No se encontró el archivo de configuración.")
         print("="*70)
@@ -170,6 +188,7 @@ class ENV:
         print("="*70)
 
     def _show_manual_update_instructions(self, missing_vars):
+        from builtins import print  # Instrucciones y preguntas de configuración interactiva.
         print("\n" + "="*70)
         print(f"⚠️  Faltan variables en {self._env_path}:")
         for var in missing_vars:
@@ -184,6 +203,7 @@ class ENV:
         print("="*70)
 
     def _create_env_file(self):
+        from builtins import print  # Instrucciones y preguntas de configuración interactiva.
         print("\n🔐 Configuración inicial del entorno")
         print("Introduce los siguientes datos (puedes pegar desde el portapapeles):\n")
         data = {}
@@ -196,6 +216,7 @@ class ENV:
         print(f"\n✅ Archivo .env creado en {self._env_path}")
 
     def _complete_env(self, missing_vars):
+        from builtins import print  # Instrucciones y preguntas de configuración interactiva.
         print("\n🔐 Completando configuración (puedes pegar los valores)")
         for var in missing_vars:
             value = input(f"{var}: ").strip()

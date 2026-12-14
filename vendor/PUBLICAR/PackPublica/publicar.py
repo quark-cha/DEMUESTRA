@@ -1,4 +1,6 @@
+from .logging import detail_print as print
 from pathlib import Path
+from .publication_policy import is_internal_document
 
 print("PUBLICAR: cargando motor de documentos...", flush=True)
 
@@ -32,7 +34,8 @@ class Publicar:
     def explorar(self):
         self.documentos.clear()
         self.md_objects.clear()
-        archivos = sorted(self.raiz.glob("*.md"))
+        archivos = [path for path in sorted(self.raiz.glob("*.md"))
+                    if not is_internal_document(path)]
         print(
             f"PUBLICAR: explorando {len(archivos)} documentos en {self.raiz}",
             flush=True,

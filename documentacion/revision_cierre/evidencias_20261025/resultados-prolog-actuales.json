@@ -1,0 +1,38 @@
+[
+  {
+    "Caso": "ES46_actual",
+    "Archivo": "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\Proyectos\\ES_46_RV6\\ES_46_RV6.md",
+    "SHA256": "1a6347bb2e7f67f2a27d7f20b27cb3b3b2d45af25a58bfc8bdf6bc5c8e817000",
+    "Codigo": 0,
+    "Resultados": [
+      "TEOREMA_MD|t_iso|DERIVADO",
+      "TEOREMA_MD|t_riemann|DERIVADO",
+      "RESULTADO PROLOG MD: TEOREMA_DERIVADO_DESDE_PREMISAS_DECLARADAS"
+    ]
+  },
+  {
+    "Caso": "ES52_actual",
+    "Archivo": "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\Proyectos\\ES_52\\ES_52_Maquina_V_UNIHOLOG.md",
+    "SHA256": "8c5108a96015aa8461cc1b518d1fa57aef5fd31f000ab287edb9c8b8e33272dc",
+    "Codigo": 0,
+    "Resultados": [
+      "TEOREMA_MD|t_amplitudecond|DERIVADO",
+      "TEOREMA_MD|t_secuenciacond|DERIVADO",
+      "RESULTADO PROLOG MD: TEOREMA_DERIVADO_DESDE_PREMISAS_DECLARADAS"
+    ]
+  },
+  {
+    "Caso": "ES46_prueba_negativa",
+    "Archivo": "C:\\Users\\vedq\\.codex\\attachments\\88032e03-803a-4a2d-9f93-24fc92329859\\Texto pegado.txt",
+    "SHA256": "0d47797a42cf819faae84520637df50155b851764912f47f542076ae420ad4e9",
+    "Codigo": 2,
+    "Resultados": [
+      "TEOREMA_MD|t_iso|DERIVADO",
+      "TEOREMA_MD|t_zero_to_integer_closure|DERIVADO",
+      "TEOREMA_MD|t_riemann|NO_DEMOSTRADO",
+      "RESULTADO PROLOG MD: NO_DEMOSTRADO",
+      "FALTA: cierre de todas las dependencias declaradas",
+      "OBLIGACION|DEPENDENCY_CLOSURE_T_RIEMANN|ABIERTA|No se pudieron cerrar todas las dependencias declaradas del objetivo T_RIEMANN."
+    ]
+  }
+]

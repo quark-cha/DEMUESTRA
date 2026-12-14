@@ -1,0 +1,50 @@
+{
+  "author": "Víctor Estrada Díaz",
+  "license": "https://estradad.es/licencia.php",
+  "real_catalog_check": {
+    "principal": "ES_52_Maquina_V_UNIHOLOG.md",
+    "complementarios": [
+      "ES_52_Indice_recursos.md",
+      "ES_52_Laminas_Q_V.md",
+      "ES_52_Presentacion_comunidad.md",
+      "ES_52_Relaciones_medida_y_Bell.md",
+      "Traductores_V/ES_52_Traductores_y_compiladores_de_V.md"
+    ],
+    "enlaces_comprobados": 10
+  },
+  "tests": {
+    "isolation_and_catalog": {
+      "run": 18,
+      "passed": 18
+    },
+    "broader_suite": {
+      "run": 45,
+      "errors": 4,
+      "same_errors_with_original_code": true
+    }
+  },
+  "isolated_ES_46": {
+    "build_id": "ee3621bf7b4d47048a89bbafd1215d3b",
+    "compiled": true,
+    "accepted_nodes": 61,
+    "newly_certified_nodes": [],
+    "lost_nodes": [],
+    "pending_nodes": [
+      "P_ExclusionRhoEta",
+      "T_RIEMANN"
+    ],
+    "global_verified": false,
+    "ES_52_in_execution_log": false,
+    "sources_unchanged": {
+      "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\Proyectos\\ES_46_RV6\\ES_46_RV6.md": true,
+      "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\UNIHOLOG\\ES_46_RV6.md": true
+    }
+  },
+  "changed_code": {
+    "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\publica.py": "c2674af908c3a18d9a44d7b9088bd94c9a1a8b983850cdf370888b9556b9453b",
+    "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\PckDemuestra\\documentos_proyecto.py": "ab31489413c99e196ef68aadc60b9157f6c40d49356bbdacb5a06c0078e4158e",
+    "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\PckDemuestra\\tests\\test_aislamiento_publicacion.py": "3516f0781201afd83539a2d1c9ef82381cd2548d3cc333d56d8e4a7f4ef66243"
+  },
+  "remote_publication": false,
+  "scope": "Corrección de catálogo e independencia editorial. No altera las premisas o veredictos de ningún proyecto. La ejecución exclusiva de ES_46 completa su comprobación aunque ES_52 tenga una traducción pendiente."
+}

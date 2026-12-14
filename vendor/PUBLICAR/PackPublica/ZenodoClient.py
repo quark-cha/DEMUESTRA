@@ -1,3 +1,4 @@
+from .logging import detail_print as print
 # PackPublica/ZenodoClient.py
 
 from pathlib import Path

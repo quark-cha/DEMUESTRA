@@ -65,7 +65,7 @@ def validar_enlaces_documentales(proyecto):
     companions = []
     registered = {ruta_local(root, entry['fuente']) for entry in catalog['documentos']}
     for path in sorted(root.rglob('*.md')):
-        if {'bck', 'respaldos', 'archivo_local', '.git', '__pycache__'}.intersection(path.relative_to(root).parts):
+        if {'bck', 'respaldos', 'archivo_local', '.git', '__pycache__', 'logs'}.intersection(part.casefold() for part in path.relative_to(root).parts):
             continue
         lines = path.read_text(encoding='utf-8-sig').splitlines()
         if not lines or not lines[0].startswith(marker):
@@ -235,3 +235,5 @@ def sincronizar_locales(proyecto, destino):
         if path.read_bytes() != original:
             raise OSError(f'Copia local no coincidente: {path}')
     return [path for _, path in copies]
+
+# Autor: Víctor Estrada Díaz. Código HL3. Condiciones éticas: https://estradad.es/licencia.php

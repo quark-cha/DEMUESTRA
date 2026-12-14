@@ -1,3 +1,4 @@
+from .seleccion_md import exigir_fuente_demostracion
 import json as json_lib
 import re
 
@@ -55,10 +56,13 @@ class Json(Publicacion):
     MARKER_RE = re.compile(r"\$?(?P<marker>" + MARKER_PATTERN + r")\$?")
 
     def __init__(self, md_obj):
+        exigir_fuente_demostracion(md_obj.fichero)
         super().__init__(md_obj.documento)
         self.origen = md_obj
         self.md = md_obj
-        self.contenido = self._generar()
+        self.forzado = getattr(md_obj, 'forzado', False)
+        cached = self._cached_content()
+        self.contenido = cached if cached is not None else self._generar()
 
     def _title(self, text):
         match = re.search(r"^#\s+(.+)$", text, re.MULTILINE)
@@ -280,9 +284,20 @@ class Json(Publicacion):
                 if display_open >= 0 and text.count("$$", 0, item["start"]) % 2 == 1:
                     item["body_start"] = display_open
 
+        declared_ids = {item["id"] for item in declarations}
         nodes = []
+        trailing_start = None
         for index, item in enumerate(declarations):
             next_start = declarations[index + 1]["body_start"] if index + 1 < len(declarations) else len(text)
+            if index == len(declarations) - 1:
+                enclosing = [heading for heading in headings if heading.start() < item["start"]]
+                level = len(enclosing[-1].group("marks")) if enclosing else 1
+                boundaries = [heading for heading in headings
+                              if item["end"] < heading.start() < next_start
+                              and len(heading.group("marks")) <= level]
+                if boundaries:
+                    trailing_start = boundaries[0].start()
+                    next_start = trailing_start
             raw_body = text[item["body_start"]:next_start].strip()
             explicit_deps, body = self._explicit_deps(raw_body)
             kind = self.PREFIX_KIND.get(item["prefix"], "concept")
@@ -295,7 +310,7 @@ class Json(Publicacion):
                 deps.append(base_id)
             for dep in explicit_deps:
                 normalized = self._marker_id(dep) if re.match(r"^[DAPT]_", dep) else dep
-                if normalized in valid_previous_ids and normalized not in deps:
+                if normalized in declared_ids and normalized not in deps:
                     deps.append(normalized)
 
             for dep in self._referenced_ids(body, valid_previous_ids):
@@ -330,7 +345,24 @@ class Json(Publicacion):
 
             nodes.append(node)
 
-        return self._append_heading_theorems(text, nodes)
+        nodes = self._append_heading_theorems(text, nodes)
+        if trailing_start is not None:
+            trailing = text[trailing_start:]
+            tail_headings = list(self.HEADING_RE.finditer(trailing))
+            used_ids = {node["id"] for node in nodes}
+            for heading, node in zip(tail_headings, self._nodes_from_headings(trailing)):
+                base_id = node["id"]
+                suffix = 2
+                while node["id"] in used_ids:
+                    node["id"] = f"{base_id}_{suffix}"
+                    suffix += 1
+                used_ids.add(node["id"])
+                node["source"] = {
+                    "file": self.md.fichero.name,
+                    "start_line": text.count("\n", 0, trailing_start + heading.start()) + 1,
+                }
+                nodes.append(node)
+        return nodes
 
     def _nodes_from_headings(self, text):
         headings = list(self.HEADING_RE.finditer(text))
@@ -360,14 +392,15 @@ class Json(Publicacion):
 
             body_start = heading.end()
             body_end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
-            body = text[body_start:body_end].strip()
+            explicit_deps, body = self._explicit_deps(text[body_start:body_end].strip())
             nodes.append(
                 {
                     "id": node_id,
                     "kind": "concept",
                     "name": raw_title,
                     "description": body or raw_title,
-                    "deps": [],
+                    "deps": list(dict.fromkeys(explicit_deps)),
+                    **({"measurement_relationship": "unclear"} if len(set(explicit_deps)) >= 2 else {}),
                 }
             )
         return nodes
@@ -385,5 +418,54 @@ class Json(Publicacion):
             "authors": self._authors(text),
             "nodes": nodes,
         }
-        validate_artifact(data)
+        from .scientific_review import review_metadata
+        notice = review_metadata(text, self.md.fichero.name)
+        if notice:
+            data['scientific_review_notice'] = notice
+        node_count = validate_artifact(data)
+        # La compatibilidad de formato se emite aqui; los consumidores no
+        # reescriben el JSON formal ni incorporan resultados de otros motores.
+        data["adec_compatible"] = True
+        data["adec_node_count"] = node_count
+        data["adec_access"] = {
+            "engine": "ADEC v0.8.6",
+            "mode": "remote_url_or_file_upload",
+            "automatic_url_json": False,
+            "reason": (
+                "La web copia la URL publica y descarga el JSON para cargarlo "
+                "desde el selector de archivos de ADEC."
+            ),
+        }
+        from .licencia_autor import metadatos
+        data["license"] = metadatos()
         return json_lib.dumps(data, ensure_ascii=False, indent=2)
+
+# AUTORÍA, LICENCIAS Y CONDICIONES DE USO
+#
+# AUTOR: VÍCTOR ESTRADA DÍAZ
+# WEB: https://estradad.es/
+# LICENCIA Y CONDICIONES DEL AUTOR: https://estradad.es/licencia.php
+#
+# Todo tercero que utilice material original del autor debe reconocer expresamente
+# la autoría de Víctor Estrada Díaz, conservar la referencia a su obra y respetar
+# las licencias y condiciones éticas publicadas en la página indicada.
+# El autor considera no autorizado y contrario a sus condiciones todo uso que
+# omita la atribución exigida o incumpla su licencia ética. El acceso al material
+# no elimina estas condiciones ni concede autorización para otros usos.
+#
+# TEXTOS: CC BY-NC-SA 4.0 — atribución, uso no comercial y compartir igual,
+# conforme al texto de la licencia aplicable.
+# CÓDIGO: HL3 — consultar sus condiciones y restricciones éticas en la página
+# de licencia del autor.
+#
+# Queda estrictamente prohibido destinar el material original del autor a la
+# guerra, la dominación, la explotación, la vigilancia masiva, la discriminación
+# o cualquier uso contrario a los derechos humanos, a la dignidad humana o a los
+# principios éticos de su licencia.
+#
+# Conservar la autoría, los avisos y las referencias a las licencias. Este aviso
+# no sustituye el texto completo enlazado ni cambia las licencias de materiales
+# de terceros.
+#
+# Licencia y condiciones completas del autor:
+# https://estradad.es/licencia.php

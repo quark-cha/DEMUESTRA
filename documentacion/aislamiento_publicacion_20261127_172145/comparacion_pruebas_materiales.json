@@ -1,0 +1,22 @@
+{
+  "actual": {
+    "tests_run": 4,
+    "errors": [
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_failed_transfer_does_not_publish_new_catalog_or_index",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_presentation_and_resource_index_link_published_pdfs_not_markdown",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_real_catalog_includes_php_all_images_and_translator_subfolders",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_remote_directories_prepared_before_upload_and_index_last"
+    ],
+    "failures": []
+  },
+  "anterior": {
+    "tests_run": 4,
+    "errors": [
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_failed_transfer_does_not_publish_new_catalog_or_index",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_presentation_and_resource_index_link_published_pdfs_not_markdown",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_real_catalog_includes_php_all_images_and_translator_subfolders",
+      "test_publicacion_materiales.PublicacionMaterialesTests.test_remote_directories_prepared_before_upload_and_index_last"
+    ],
+    "failures": []
+  }
+}

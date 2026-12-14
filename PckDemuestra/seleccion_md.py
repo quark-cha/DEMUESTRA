@@ -1,27 +1,22 @@
 """Seleccion de fuentes evaluables sin modificar los documentos."""
 
 from pathlib import Path
-import re
 from .salida_archivos import enlace_archivo
 
 
-PATRON_CABECERA = re.compile(r"^# [A-Za-z]{2}_+[0-9]+:[ \t]+\S.*$")
+# Regla única de PUBLICAR, compartida con su copia incluida en DEMUESTRA.
+try:
+    from PackPublica.seleccion_md import PATRON_CABECERA, es_markdown_demostracion
+except ModuleNotFoundError as error:
+    if error.name != 'PackPublica':
+        raise
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'vendor' / 'PUBLICAR'))
+    from PackPublica.seleccion_md import PATRON_CABECERA, es_markdown_demostracion
 
 
 def aviso_no_demostracion(ruta):
-    return f"\u2139 {enlace_archivo(ruta)} \u2014 No es un archivo para demostraci\u00f3n"
-
-
-def es_markdown_demostracion(ruta):
-    ruta = Path(ruta)
-    if ruta.suffix.lower() != ".md":
-        return False
-    try:
-        with ruta.open(encoding="utf-8-sig") as fuente:
-            primera_linea = fuente.readline().rstrip("\r\n")
-    except FileNotFoundError:
-        return False
-    return PATRON_CABECERA.fullmatch(primera_linea) is not None
+    return f"ℹ {enlace_archivo(ruta)} — No es un archivo para demostración"
 
 
 def fuente_principal(proyecto):
@@ -43,3 +38,29 @@ def fuente_principal(proyecto):
 def proyecto_evaluable(proyecto):
     fuente = fuente_principal(proyecto)
     return fuente is not None and es_markdown_demostracion(fuente)
+
+
+def fuente_derivado(proyecto, artefacto):
+    """Localiza la fuente actual por huella, tambien en proyectos con varios MD."""
+    import hashlib
+    import json
+    from PackPublica.procedencia_formal import recibo_derivado
+    try:
+        registro = json.loads(recibo_derivado(artefacto).read_text(encoding="utf-8"))
+        esperado = registro.get("source_sha256")
+    except (OSError, ValueError, AttributeError):
+        esperado = None
+    excluidos = {"anterior", "historial", "respaldos", "backups", "bck",
+                 "archivo_local", "logs", ".lake", "__pycache__"}
+    proyecto = Path(proyecto)
+    for fuente in sorted(proyecto.rglob("*.md")):
+        partes = fuente.relative_to(proyecto).parts[:-1]
+        if (excluidos.intersection(p.casefold() for p in partes)
+                or any(p.casefold().startswith('.anterior_') for p in partes)):
+            continue
+        if (esperado and es_markdown_demostracion(fuente)
+                and hashlib.sha256(fuente.read_bytes()).hexdigest() == esperado):
+            return fuente
+    raise ValueError(
+        f"No se encuentra la fuente MD actual del derivado {Path(artefacto).name}. "
+        "Regenerar mediante PUBLICAR. Este fallo del proceso no refuta el documento.")

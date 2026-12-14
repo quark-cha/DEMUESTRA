@@ -1,7 +1,45 @@
+from .logging import detail_print as print, publication_status
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 import sys
+
+
+# Contar columnas visibles sin contar escapes de color ni enlaces de la terminal.
+import re
+import unicodedata
+import shutil
+_ANSI = re.compile(r'(\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~])')
+
+
+def _cell_width(char):
+    if unicodedata.category(char) in {'Mn', 'Me', 'Cf', 'Cc'}:
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in {'W', 'F'} else 1
+
+
+def _visible_width(text):
+    return sum(_cell_width(char) for char in _ANSI.sub('', text))
+
+
+def _fit_progress_text(text, columns):
+    result = []
+    used = 0
+    stopped = False
+    for part in _ANSI.split(text):
+        if _ANSI.fullmatch(part):
+            result.append(part)
+            continue
+        for char in part:
+            width = _cell_width(char)
+            if char in '\r\n\t':
+                char, width = ' ', 1
+            if stopped or used + width > columns:
+                stopped = True
+                continue
+            result.append(char)
+            used += width
+    return ''.join(result)
 
 
 @dataclass
@@ -56,12 +94,17 @@ class TreeTrace:
 
     def start_destination(self) -> None:
         self.line(f"[DESTINO] {self.destination} START")
+        publication_status(self.destination, 'RUNNING', self.result.details.get('url', ''))
         self.indent += 1
 
     def finish_destination(self, status: str) -> None:
         self.result.status = status
         self.indent = max(0, self.indent - 1)
         self.line(f"[DESTINO] {self.destination} {status}")
+        visible_status = self.result.details.get('publication_status', status) if status == 'OK' else status
+        detail = (f'{len(self.result.files_uploaded)} subidos, '
+                  f'{len(self.result.files_equal)} iguales, {len(self.result.files_deleted)} retirados')
+        publication_status(self.destination, visible_status, self.result.details.get('url', ''), detail)
 
     @contextmanager
     def phase(self, name: str, required: bool = True):
@@ -85,10 +128,6 @@ class TreeTrace:
             self.current_phase = previous
 
     def line(self, message: str) -> None:
-        if ProgressBar.active_line:
-            sys.stdout.write("\n")
-            sys.stdout.flush()
-            ProgressBar.active_line = False
         print(f"{'|   ' * self.indent}{message}")
 
     def kv(self, key: str, value: Any) -> None:
@@ -131,7 +170,8 @@ class TreeTrace:
             parts.append(f"error={failure.error}")
         if cause:
             parts.append(f"causa={cause}")
-        self.line("|-- " + " | ".join(parts))
+        from .logging import get_logger
+        get_logger().error(" | ".join(parts))
 
 
 class ProgressBar:
@@ -163,12 +203,22 @@ class ProgressBar:
     def finish(self, label: str = "completado") -> None:
         if self.total <= 0:
             return
-        self.current = self.total
+        if label.casefold() not in {'fallo', 'error', 'failed'}:
+            self.current = self.total
         self._render(label)
-        sys.stdout.write("\n")
-        sys.stdout.flush()
         self._active = False
+        if self.__class__.active_line:
+            sys.stdout.write('\n')
+            sys.stdout.flush()
         self.__class__.active_line = False
+
+    def track(self, items, label=str):
+        self.start()
+        for index, item in enumerate(items):
+            self.update(index, label(item))
+            yield item
+            self.update(index + 1, label(item))
+        self.finish()
 
     def message(self, text: str) -> None:
         if self.__class__.active_line:
@@ -198,17 +248,34 @@ class ProgressBar:
         progress.finish("reintentando")
 
     def _render(self, label: str) -> None:
-        ratio = 1.0 if self.total == 0 else self.current / self.total
-        done = int(round(self.width * ratio))
-        bar = "#" * done + "-" * (self.width - done)
-        percent = int(round(ratio * 100))
-        text = f"\r{self.title} [{bar}] {self.current}/{self.total} {percent:3d}%"
-        if label:
-            text += f"  {label[:80]}"
-        padding = ""
-        if self._last_len > len(text):
-            padding = " " * (self._last_len - len(text))
-        sys.stdout.write(text + padding)
-        sys.stdout.flush()
-        self._last_len = len(text)
-        self.__class__.active_line = True
+        from .logging import get_logger
+        get_logger().info('%s %s/%s %s', self.title, self.current, self.total, label)
+        from .logging import _console_line
+        import time
+        now = time.monotonic()
+        percent = int(100 * self.current / self.total) if self.total else 0
+        bucket = percent // 10
+        if sys.stdout.isatty():
+            if self.current not in (0, self.total) and now - getattr(self, '_last_render', 0) < 0.2:
+                return
+            columns = max(1, shutil.get_terminal_size(fallback=(100, 20)).columns - 1)
+            bar_width = min(self.width, max(4, columns // 5))
+            filled = int(bar_width * self.current / self.total) if self.total else 0
+            bar = '#' * filled + '-' * (bar_width - filled)
+            status = f'[{bar}] {percent:3d}% {self.current}/{self.total}'
+            title_columns = max(0, columns - _visible_width(status) - 1)
+            title = _fit_progress_text(self.title, title_columns)
+            message = f'{title} {status}'
+            remaining = columns - _visible_width(message)
+            if label and remaining > 4:
+                message += _fit_progress_text(' · ' + label, remaining)
+            message = _fit_progress_text(message, columns)
+            # Limpiar y volver al inicio sin alcanzar la última columna (evita autowrap).
+            sys.stdout.write('\r\x1b[2K' + message)
+            sys.stdout.flush()
+            self._last_len = _visible_width(message)
+            self.__class__.active_line = True
+            self._last_render = now
+        elif bucket != getattr(self, '_last_bucket', -1):
+            _console_line(f'{self.title}: {percent}% ({self.current}/{self.total}) · {label}')
+        self._last_bucket = bucket

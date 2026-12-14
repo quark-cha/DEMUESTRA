@@ -1,22 +1,62 @@
 {
   "EN_INSTRUCTIONS.md": {
     "completed": true,
-    "source_sha256": "819692aeaeecc69fbd00de02f03e98c151ae79720c9de41f65168378d83d9c5a"
+    "source_sha256": "819692aeaeecc69fbd00de02f03e98c151ae79720c9de41f65168378d83d9c5a",
+    "outputs_sha256": {
+      "htmls/EN_INSTRUCTIONS.html": "33867f31f1edef7f84615a19cfc5eeb2caef997642ea41f540447f8b74425f70",
+      "pdfs/EN_INSTRUCTIONS.pdf": "547af450adb0dd7911716f6480d399e6cb155907dfc4c9bbad2095599a9ae9df",
+      "docxs/EN_INSTRUCTIONS.docx": "a0efc71a449c637ac406c76f9a9478e4bbedb66c71451b5d548dc4c72ba42e85",
+      "odts/EN_INSTRUCTIONS.odt": "1a5573313e2927c29c467544704e13f60631f6c1e60b8c5cbb2aef8111ff1004"
+    }
   },
   "ES_INTRUCCIONES.md": {
     "completed": true,
-    "source_sha256": "043245012438721d763eecfdd044958f7e759ea6424c2c8137567c3c971dbb52"
+    "source_sha256": "043245012438721d763eecfdd044958f7e759ea6424c2c8137567c3c971dbb52",
+    "outputs_sha256": {
+      "htmls/ES_INTRUCCIONES.html": "4c1a11b35b2d11296d2989f832341a132ffa0f5bc78b8c5929ea74a7c24e6dcf",
+      "pdfs/ES_INTRUCCIONES.pdf": "9988933d1ec3654f30ec270a77db0ca133a472a3a9b37b29a2eb5e227956c035",
+      "docxs/ES_INTRUCCIONES.docx": "79afcf4149f1015ec61bfdb6d86c8f12ad1f1ba18c7b0f8b13cfe42fd72285ad",
+      "odts/ES_INTRUCCIONES.odt": "6b3c5de4ca185693af803cad6dcb3e4f556245b29c0c4b693ee5e5bf45b53c68"
+    }
   },
   "FR_INSTRUCTIONS.md": {
     "completed": true,
-    "source_sha256": "fc558d978394e42fa3efaa3c85b6eefff39bb2576ce322eb6c0e75770f23b421"
+    "source_sha256": "fc558d978394e42fa3efaa3c85b6eefff39bb2576ce322eb6c0e75770f23b421",
+    "outputs_sha256": {
+      "htmls/FR_INSTRUCTIONS.html": "8de1bb9cffec8d9b37d0127d57baaead53956a653cad4fc1e64cd9f49cc14ae9",
+      "pdfs/FR_INSTRUCTIONS.pdf": "f7b3c9a62a49b19048e10035dd3b7acc14128b92ec80d25a3b67e3570d1bf911",
+      "docxs/FR_INSTRUCTIONS.docx": "b6203b83db0d6f3ba8a800eb371dcac802e66e193f2a770beaa2529ad341ee1d",
+      "odts/FR_INSTRUCTIONS.odt": "e99f4913341be124e8344762103725ab69b3960722d30c9ca9bc4e81fbb4ce27"
+    }
   },
   "IT_INSTRUCTIONS.md": {
     "completed": true,
-    "source_sha256": "b5adf8e88a29302e7f74f55e444e874c39e609335428447b423b40dc5d386e3d"
+    "source_sha256": "b5adf8e88a29302e7f74f55e444e874c39e609335428447b423b40dc5d386e3d",
+    "outputs_sha256": {
+      "htmls/IT_INSTRUCTIONS.html": "6582dc8761e3cd034577f0da362437f1801e99928a6dc5c35766007d562b6572",
+      "pdfs/IT_INSTRUCTIONS.pdf": "d1ea946ee92d03bfd37bcfb3114c149503adb3b33b05298cf311adbd7eeb0202",
+      "docxs/IT_INSTRUCTIONS.docx": "4804cbdc1c8b91c5cd78b56da488606034ae07f1754df5f50b55ecbfe09c162c",
+      "odts/IT_INSTRUCTIONS.odt": "076607392cb4597446ffbd92df55bb1202e4ac26b71e2e051e35516c38ff4ad5"
+    }
   },
   "README.md": {
     "completed": true,
-    "source_sha256": "c2a624e7d5590dead0955c769df1fdbf6471f2233c2ed64495c873280861eda4"
+    "source_sha256": "c2a624e7d5590dead0955c769df1fdbf6471f2233c2ed64495c873280861eda4",
+    "outputs_sha256": {
+      "htmls/README.html": "baeba55c2efe84980b7026ed711a4ee96af0ef0de643460fe39ccde84acc9d69",
+      "pdfs/README.pdf": "577e0cfdb3ce54bb1930698bf1f02994746ea4e1c1a9c387ea215eee38714bff",
+      "docxs/README.docx": "914efd13263464691cb9e9c22de2faaa11d950a191ba4b08076d065130e0ced4",
+      "odts/README.odt": "152393827afff65f964a5a4308dc7ccf82598f23a25d918a6092ec03d7631390"
+    }
+  },
+  "AGENTS.md": {
+    "completed": true,
+    "source_sha256": "dc7c4c1d3d75078d8619084ab37a5808eee3a300caf0f188c74f563a7c56d895",
+    "outputs_sha256": {
+      "htmls/AGENTS.html": "9b9e3794d554bfe1740379a9ba70cd3d0939683d09ca7e7261c4fc4744da3b04",
+      "pdfs/AGENTS.pdf": "0a0cb0102050c89d05dbd61433d11ed333a2cdb8365b9b45e227077602c37280",
+      "docxs/AGENTS.docx": "f88560781b9f73893f812801e68a69d960b8e4cbba21cbe9e41c490fe12bf6fe",
+      "odts/AGENTS.odt": "f1a5e66bed4994f34f1a869ffa41bcaa47adde263ba94fa8366a21a34a9c2a4c"
+    }
   }
 }

@@ -4,6 +4,7 @@ import html
 import os
 from pathlib import Path
 import re
+from .modo_local import es_modo_local
 
 
 def config_root():
@@ -16,7 +17,7 @@ def config_root():
 
 def local_author():
     values = {}
-    for filename in (".env", "author.env"):
+    for filename in (("author.env",) if es_modo_local() else (".env", "author.env")):
         path = config_root() / filename
         if path.is_file():
             for line in path.read_text(encoding="utf-8-sig").splitlines():

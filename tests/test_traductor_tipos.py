@@ -74,7 +74,7 @@ class TiposTests(unittest.TestCase):
     def test_es46_executable_code_unchanged_by_type_fixes(self):
         old = load_vendor("_demuestra_antes_tipos",
                           ROOT / "documentacion/ES_52/respaldos/traductor_tipos_20261008")
-        source = ROOT / "Proyectos/ES_46_RV6/ES_46_RV6.md"
+        source = ROOT / "documentacion/ES_46_RV6/no_regresion/fuentes/ES_46_RV6.md"
         before = source.read_bytes()
         results = []
         for vendor in (old, pack):

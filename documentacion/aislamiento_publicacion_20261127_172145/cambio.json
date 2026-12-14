@@ -1,0 +1,15 @@
+{
+  "author": "Víctor Estrada Díaz",
+  "license": "https://estradad.es/licencia.php",
+  "files": {
+    "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\PckDemuestra\\documentos_proyecto.py": {
+      "before": "33520b92c5ba3009cedaad4800b5691f2a88d93fdfcdfcaaafe0033ac78a8f9f",
+      "after": "5c9b17b7d814f36d1c3205af8377d389b4dc9d290306113e6145f882b3cbd61a"
+    },
+    "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\publica.py": {
+      "before": "8780e5d374f7523d5bafff4805b6b99a4f5e0e5bf0fccedc21fdab58fdefc130",
+      "after": "c2674af908c3a18d9a44d7b9088bd94c9a1a8b983850cdf370888b9556b9453b"
+    }
+  },
+  "scope": "Excluir exportaciones de logs del descubrimiento de complementarios y aislar los errores editoriales por proyecto sin publicar el dossier fallido. No se cambian premisas, MD, traductores o certificados."
+}

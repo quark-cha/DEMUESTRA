@@ -48,7 +48,8 @@ class RespaldoEvaluacionTests(unittest.TestCase):
 
     def test_normal_rotation_and_stale_backups_preserved(self):
         self.assertTrue(self.save(self.name))
-        self.assertEqual((self.root / "anterior" / self.audit).read_bytes(), (self.root / self.audit).read_bytes())
+        self.assertEqual((self.root / "anterior" / self.audit).read_bytes(), b'{"version":"actual"}')
+        self.assertFalse((self.root / self.audit).exists(), 'El resultado archivado no debe seguir disponible como actual')
         self.assert_legacy_preserved()
 
     def test_temporary_windows_permission_error_is_retried(self):
@@ -104,7 +105,8 @@ class RespaldoEvaluacionTests(unittest.TestCase):
         with patch.object(shutil, "rmtree", side_effect=PermissionError("Bloqueado")), contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(self.save(self.name))
         self.assertTrue(list(self.root.glob(".anterior_descartado_*")))
-        self.assertEqual((self.root / "anterior" / self.audit).read_bytes(), (self.root / self.audit).read_bytes())
+        self.assertEqual((self.root / "anterior" / self.audit).read_bytes(), b'{"version":"actual"}')
+        self.assertFalse((self.root / self.audit).exists(), 'El resultado archivado no debe seguir disponible como actual')
         self.assert_legacy_preserved()
 
 

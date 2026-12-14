@@ -63,6 +63,17 @@ class WebMaterialesTests(unittest.TestCase):
         self.assertEqual(set(documents[0]['links']), {'md', 'pdf'})
         self.assertIn('Anexos%20con%20espacios/anexo.pdf?v=', documents[0]['links']['pdf'])
 
+    def test_review_notice_is_visible_above_results_and_escaped(self):
+        notice = 'Negar la crítica y el análisis es incompatible con la práctica científica. <script>alert(99)</script>'
+        self.archivo('ES_99.json', json.dumps({'title': 'Proyecto de prueba',
+            'scientific_review_notice': {'title': 'Apertura a la crítica y alcance de las pruebas', 'text': notice}}))
+        html = self.php()
+        self.assertIn('Negar la crítica y el análisis', html)
+        self.assertIn('aria-label="Apertura a la crítica y alcance de las pruebas"', html)
+        self.assertIn('&lt;script&gt;alert(99)&lt;/script&gt;', html)
+        self.assertNotIn('<script>alert(99)</script>', html)
+        self.assertLess(html.index('Negar la crítica y el análisis'), html.index('4. Auditoría final'))
+
     def test_coverage_separates_tool_limits_from_refutations(self):
         self.archivo('CERTIFICADO_PARCIAL_LEAN_ES_99.json', json.dumps({
             'certified_nodes': [f'P_{i}' for i in range(38)],

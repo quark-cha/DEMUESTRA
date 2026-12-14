@@ -1,9 +1,10 @@
+import re
 try:
     from .formal_ast import Ast, derivative_symbol, expand_derivative
-    from .formal_semantic import FunctionType, SymbolTable
+    from .formal_semantic import FunctionType, SymbolTable, type_components
 except ImportError:
     from PackPublica_formal_ast import Ast, derivative_symbol, expand_derivative
-    from PackPublica_formal_semantic import FunctionType, SymbolTable
+    from PackPublica_formal_semantic import FunctionType, SymbolTable, type_components
 
 
 class SymbolInferenceError(ValueError):
@@ -34,6 +35,14 @@ class SymbolInference:
         self._calls = {}
 
     def infer(self, classified_nodes):
+        classified_nodes = tuple(classified_nodes)
+        # An explicit prose declaration supplies the same domain as n in N.
+        # Do not infer naturalness from the mere presence of a finite sum.
+        pattern = re.compile(r"(?:^|\bdonde\s+)([A-Za-z][A-Za-z0-9_]*)\s+es\s+un\s+entero\s+no\s+negativo\b", re.I | re.M)
+        for item in classified_nodes:
+            prose = getattr(getattr(item, "source", None), "prose", "")
+            for match in pattern.finditer(prose):
+                self.table.declare_value(match.group(1), "Nat")
         formulas = [
             formula.ast
             for node in classified_nodes
@@ -138,12 +147,33 @@ class SymbolInference:
                 "[" in item or "]" in item for value in components for item in value
             ):
                 return "Tuple[" + ",".join(SymbolInference._widest(column) for column in zip(*components)) + "]"
+        if values and all(value.startswith('Conditioned[') for value in values):
+            components = [type_components(value) for value in values]
+            return 'Conditioned[' + ','.join(SymbolInference._widest(column) for column in zip(*components)) + ']'
         numeric = [item for item in values if item in order]
         return order[max(order.index(item) for item in numeric)] if len(numeric) == len(values) else values[-1]
 
     def _constraints(self, node, expected=None):
+        if node.kind in {"sequence_limit", "converges"}:
+            variable, target, expression = node.children[:3]
+            if variable.kind == "identifier" and target.kind == "constant" and target.value == "INFINITY":
+                def counts_partial_sums(value):
+                    if value.kind == "summation" and value.value != "finite_set":
+                        upper = value.children[2]
+                        if upper.kind == "identifier" and upper.value == variable.value:
+                            return True
+                    return any(counts_partial_sums(child) for child in value.children)
+                if counts_partial_sums(expression):
+                    # A limit of partial sums is a sequence in its counting
+                    # parameter. An isolated finite sum does not imply this.
+                    self.table.values.setdefault(variable.value, "Nat")
+        if node.kind == 'power' and (node.children[0].kind == 'set' or self._node_type(node.children[0]).startswith('Set[')):
+            name = self._name(node.children[1])
+            if name and name not in self.table.values:
+                self.table.values[name] = 'Nat'
         if node.kind == "assertion":
-            if self._node_type(node.children[0]) != "Prop":
+            if (self._node_type(node.children[0]) != "Prop"
+                    or str(node.value).startswith("description_")):
                 name = "Assertion_" + str(node.value)
                 self._calls.setdefault(name, []).append((node.children, "Prop"))
             for child in node.children:
@@ -309,8 +339,24 @@ class SymbolInference:
             signature = self.table.functions.get(name)
             if signature:
                 return signature.result
+        if node.kind == 'set':
+            return 'Set[' + self._widest(self._node_type(child) for child in node.children) + ']'
+        if node.kind == 'power':
+            base_type = self._node_type(node.children[0])
+            if base_type.startswith('Set['):
+                if node.children[1].kind == 'sign':
+                    return base_type
+                return 'Set[List[' + base_type[4:-1] + ']]'
+            symbolic = self._name(node)
+            if symbolic in self.table.values:
+                return self.table.values[symbolic]
+            base, exponent = (self._node_type(child) for child in node.children)
+            if base in {'Nat', 'Int', 'Real', 'Complex'} and exponent in {'Nat', 'Int', 'Real', 'Complex'}:
+                return base if exponent in {'Nat', 'Int'} else self._widest((base, exponent))
         if node.kind == "tuple":
             return "Tuple[" + ",".join(self._node_type(child) for child in node.children) + "]"
+        if node.kind == "binary" and node.value == "GIVEN":
+            return "Conditioned[" + ",".join(self._node_type(child) for child in node.children) + "]"
         if node.kind == "binary" and node.value in {"PLUS", "MINUS", "PM", "MUL", "DIV"}:
             return self._widest(self._node_type(child) for child in node.children)
         if node.kind == "binary" and node.value in {
@@ -357,6 +403,10 @@ class SymbolInference:
         return result
 
     def _domain_type(self, node):
+        if node.kind == 'power':
+            power_type = self._node_type(node)
+            if power_type.startswith('Set['):
+                return power_type[4:-1]
         if node.kind == "power" and node.children[1].kind == "sign":
             node = node.children[0]
         name = self._name(node)

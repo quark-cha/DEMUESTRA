@@ -17,6 +17,7 @@ def get_logger(log_file: Path | None = None) -> logging.Logger:
 
     logger = logging.getLogger("Demuestra")
     logger.setLevel(logging.INFO)
+    logger.propagate = False
     logger.handlers.clear()
 
     formatter = logging.Formatter(
@@ -29,6 +30,7 @@ def get_logger(log_file: Path | None = None) -> logging.Logger:
     logger.addHandler(file_handler)
 
     stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setLevel(logging.ERROR)
     stream_handler.setFormatter(formatter)
     logger.addHandler(stream_handler)
 

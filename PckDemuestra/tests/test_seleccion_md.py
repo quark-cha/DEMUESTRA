@@ -24,7 +24,7 @@ class SeleccionMarkdownTests(unittest.TestCase):
         self.source = self.root / f"{self.root.name}.md"
 
     def test_valid_first_lines_and_bom(self):
-        for title in ("# ES_52: Titulo", "# en__42: Title", "\ufeff# ES_52: Titulo\r\n"):
+        for title in ("# ES_52: Titulo", "# en_42: Title", "# ES_52_00: Titulo", "\ufeff# ES_52: Titulo\r\n"):
             with self.subTest(title=title):
                 self.source.write_text(title, encoding="utf-8")
                 before = self.source.read_bytes()
@@ -32,7 +32,7 @@ class SeleccionMarkdownTests(unittest.TestCase):
                 self.assertEqual(self.source.read_bytes(), before)
 
     def test_name_and_later_heading_are_not_enough(self):
-        for title in ("# Proyecto 52", "\n# ES_52: Titulo", "<!-- nota -->\n# ES_52: Titulo",
+        for title in ("# en__42: Title", "# -ES_52: Anexo", "# Proyecto 52", "\n# ES_52: Titulo", "<!-- nota -->\n# ES_52: Titulo",
                       "## ES_52: Titulo", "# ES_52:", "# ES_52_RV6: Titulo",
                       "# ES_52:T", " # ES_52: Titulo"):
             with self.subTest(title=title):
@@ -68,6 +68,17 @@ class SeleccionMarkdownTests(unittest.TestCase):
         app._archivos_lean.assert_not_called()
         self.assertEqual(report.read_bytes(), before)
         self.assertEqual(app._estado_ultimo_proyecto, "NO EVALUADO")
+
+    def test_global_validation_does_not_launch_lake_for_invalid_header(self):
+        self.source.write_text('# Anexo\n# ES_52: Cabecera tardía', encoding='utf-8')
+        app = object.__new__(Demuestra)
+        app._proyectos_pendientes = Mock(return_value=[self.root])
+        app._archivos_lean = Mock(side_effect=AssertionError('No se debe buscar Lean'))
+        app.comprobar_lake = Mock(side_effect=AssertionError('No se debe iniciar Lake'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(app.validar(), 0)
+        app._archivos_lean.assert_not_called()
+        app.comprobar_lake.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -40,6 +40,12 @@ class FormalGraph:
     INLINE_MATH_RE = re.compile(r"(?<!\$)\$(?!\$)(?P<formula>.*?)(?<!\$)\$(?!\$)", re.DOTALL)
     HEADING_RE = re.compile(r"^(?P<marks>#{1,6})\s+.+$", re.MULTILINE)
 
+    SCOPED_VALUE_NOTATION_RE = re.compile(
+        r"(?:La\s+escritura\s+de|The\s+notation)\s*\$(?P<symbol>[^$]+)\$"
+        r"\s*(?:en|in)\s*\$(?P<node>[^$]+)\$"
+        r"\s*(?:designa\s+el\s+valor\s+l[ií]mite|denotes\s+the\s+limiting\s+value)"
+        r"\s*\$(?P<value>[^$]+)\$", re.IGNORECASE)
+
     def __init__(self, md_obj):
         self.md = md_obj
         self.nodes = [node for node in self._nodes_from_markdown() if node.get("id")]
@@ -130,7 +136,10 @@ class FormalGraph:
 
     def _referenced_ids(self, body, valid_previous_ids):
         refs = []
-        for match in self.MARKER_RE.finditer(body):
+        # A notation note identifies its target; it does not assume that target.
+        # Explicit Deps lines are processed separately and remain authoritative.
+        reference_body = self.SCOPED_VALUE_NOTATION_RE.sub("", body)
+        for match in self.MARKER_RE.finditer(reference_body):
             ref = self._marker_id(match.group("marker"))
             if ref in valid_previous_ids and ref not in refs:
                 refs.append(ref)
@@ -222,11 +231,21 @@ class FormalGraph:
                     item["body_start"] = display_open
 
         nodes = []
+        trailing_start = None
         for index, item in enumerate(declarations):
             next_start = (
                 declarations[index + 1]["body_start"]
                 if index + 1 < len(declarations) else len(text)
             )
+            if index == len(declarations) - 1:
+                enclosing = [heading for heading in headings if heading.start() < item["start"]]
+                level = len(enclosing[-1].group("marks")) if enclosing else 1
+                boundaries = [heading for heading in headings
+                              if item["end"] < heading.start() < next_start
+                              and len(heading.group("marks")) <= level]
+                if boundaries:
+                    trailing_start = boundaries[0].start()
+                    next_start = trailing_start
             # The node owns one exact, non-overlapping Markdown span. Keeping
             # the declaration in the span is essential when the marker is the
             # label of a displayed proposition (for example ``P_ST: ...``).
@@ -241,7 +260,7 @@ class FormalGraph:
                 deps.append(base_id)
             for dep in explicit_deps:
                 normalized = self._marker_id(dep) if re.match(r"^[DAPT]_", dep) else dep
-                if normalized in valid_previous_ids and normalized not in deps:
+                if normalized not in deps:
                     deps.append(normalized)
             for dep in self._referenced_ids(body, valid_previous_ids):
                 if dep not in deps:
@@ -260,6 +279,27 @@ class FormalGraph:
                 },
             })
         self._append_heading_theorem(text, nodes)
+        if trailing_start is not None:
+            trailing = text[trailing_start:]
+            tail_headings = list(self.HEADING_RE.finditer(trailing))
+            used = {node["id"] for node in nodes}
+            for index, heading in enumerate(tail_headings):
+                title = heading.group(0).lstrip("#").strip()
+                base_id = self._slug(title).lower()
+                node_id = base_id
+                suffix = 2
+                while node_id in used:
+                    node_id = f"{base_id}_{suffix}"
+                    suffix += 1
+                used.add(node_id)
+                end = tail_headings[index + 1].start() if index + 1 < len(tail_headings) else len(trailing)
+                explicit_deps, body = self._explicit_deps(trailing[heading.end():end].strip())
+                nodes.append({
+                    "id": node_id, "kind": "concept", "name": title,
+                    "description": body or title, "deps": list(dict.fromkeys(explicit_deps)),
+                    "source": {"file": self.md.fichero.name,
+                               "start_line": text.count("\n", 0, trailing_start + heading.start()) + 1},
+                })
         return nodes
 
     @classmethod

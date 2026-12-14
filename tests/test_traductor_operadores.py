@@ -65,7 +65,7 @@ class OperadoresTests(unittest.TestCase):
     def test_es46_frontend_does_not_lose_verified_markers(self):
         backups = sorted((ROOT / "documentacion" / "ES_52" / "respaldos").glob("traductor_operadores_*"))
         old = load_vendor("_demuestra_anterior_test", backups[-1])
-        source = ROOT / "Proyectos" / "ES_46_RV6" / "ES_46_RV6.md"
+        source = ROOT / "documentacion/ES_46_RV6/no_regresion/fuentes/ES_46_RV6.md"
         before = source.read_bytes()
         md = SimpleNamespace(texto=legacy_stability_source(source.read_text(encoding="utf-8-sig")), fichero=source)
         results = []

@@ -1,3 +1,4 @@
+from .seleccion_md import exigir_fuente_demostracion
 import json
 import re
 from collections import Counter
@@ -21,19 +22,22 @@ class Lean(Publicacion):
     """Frontend generico Markdown -> FormalGraph -> IR formal.
 
     La emision se detiene antes de crear un .lean si existe un nodo
-    demostrativo sin conclusion matematica. Nunca reutiliza archivos previos.
+    demostrativo sin conclusion matematica. Solo reutiliza salidas cuya fuente y huella siguen vigentes.
     """
 
     carpeta_salida = "lean"
     extension = ".lean"
 
     def __init__(self, md_obj):
+        exigir_fuente_demostracion(md_obj.fichero)
         # Se llama de forma explicita para conservar el contrato Publicacion
         # sin acoplar el compilador a un documento concreto.
         super().__init__(md_obj.documento)
         self.origen = md_obj
         self.md = md_obj
-        self.contenido = self._generar()
+        self.forzado = getattr(md_obj, 'forzado', False)
+        cached = self._cached_content()
+        self.contenido = cached if cached is not None else self._generar()
 
     @staticmethod
     def _alias_target(node_id, known):
@@ -68,7 +72,9 @@ class Lean(Publicacion):
         expected = {node["id"] for node in graph.nodes}
         represented = {
             item.source.node_id for item in classified
-            if item.declarations or item.claims or item.source.node_id in aliases or item.source.node_id in transparent
+            if item.declarations or item.claims
+            or (item.source.kind == "concept" and (item.steps or not item.source.formulas))
+            or item.source.node_id in aliases or item.source.node_id in transparent
         }
         omitted = sorted(expected - represented)
         if omitted:
@@ -226,6 +232,12 @@ class Lean(Publicacion):
             )
         graph, classified = self._frontend()
         self._markdown_formula_audit(graph)
+        from .formal_documental import generar_documental
+        documentary = generar_documental(self.md, graph, classified)
+        if documentary is not None:
+            if self.md.fichero.read_bytes() != before:
+                raise LeanCompilationError("El Markdown cambio durante la traduccion documental.")
+            return documentary
         aliases, _ = self._coverage_audit(graph, classified)
         if self.md.fichero.read_bytes() != before:
             raise LeanCompilationError(
@@ -251,4 +263,38 @@ class Lean(Publicacion):
         if re.search(r"\b(?:sorry|admit|axiom|opaque)\b", candidate):
             raise LeanSemanticAuditError("La salida Lean contiene una construccion prohibida.")
         from .autoria import resolve_authors, author_comment
-        return author_comment(resolve_authors(self.md.texto), "--") + candidate
+        from .scientific_review import review_comment
+        from .licencia_autor import comentario
+        return (author_comment(resolve_authors(self.md.texto), "--")
+                + review_comment(self.md.texto, self.md.fichero.name, '--') + candidate
+                + '\n\n' + comentario('--'))
+
+# AUTORÍA, LICENCIAS Y CONDICIONES DE USO
+#
+# AUTOR: VÍCTOR ESTRADA DÍAZ
+# WEB: https://estradad.es/
+# LICENCIA Y CONDICIONES DEL AUTOR: https://estradad.es/licencia.php
+#
+# Todo tercero que utilice material original del autor debe reconocer expresamente
+# la autoría de Víctor Estrada Díaz, conservar la referencia a su obra y respetar
+# las licencias y condiciones éticas publicadas en la página indicada.
+# El autor considera no autorizado y contrario a sus condiciones todo uso que
+# omita la atribución exigida o incumpla su licencia ética. El acceso al material
+# no elimina estas condiciones ni concede autorización para otros usos.
+#
+# TEXTOS: CC BY-NC-SA 4.0 — atribución, uso no comercial y compartir igual,
+# conforme al texto de la licencia aplicable.
+# CÓDIGO: HL3 — consultar sus condiciones y restricciones éticas en la página
+# de licencia del autor.
+#
+# Queda estrictamente prohibido destinar el material original del autor a la
+# guerra, la dominación, la explotación, la vigilancia masiva, la discriminación
+# o cualquier uso contrario a los derechos humanos, a la dignidad humana o a los
+# principios éticos de su licencia.
+#
+# Conservar la autoría, los avisos y las referencias a las licencias. Este aviso
+# no sustituye el texto completo enlazado ni cambia las licencias de materiales
+# de terceros.
+#
+# Licencia y condiciones completas del autor:
+# https://estradad.es/licencia.php

@@ -1,3 +1,4 @@
+from .logging import detail_print as print
 # PackPublica/ZenodoPublisher.py
 
 import json
@@ -13,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Union, Dict, List, Any
 
+from .publication_policy import is_internal_document
 from .ZenodoClient import ZenodoClient
 from .trace import ProgressBar, TreeTrace
 
@@ -53,6 +55,8 @@ class ZenodoPublisher:
             f"https://estradad.es/teorias/pdf/{Path.cwd().name}/",
         )
         self.zenodo_max_files = int(os.getenv("ZENODO_MAX_FILES", "100"))
+        self.resume_own_draft = self._read_bool_env("ZENODO_RESUME_OWN_DRAFT", default=False)
+        self._resumed_draft_id = None
         self._zip_timestamp = (1980, 1, 1, 0, 0, 0)
 
     def _new_trace(self) -> TreeTrace:
@@ -196,7 +200,7 @@ class ZenodoPublisher:
             5) calcular y guardar zenodo_local.json
         """
         pdf_dir = Path(pdf_dir)
-        trace = self._new_trace()
+        trace = TreeTrace("ZENODO preparación y consulta de estado")
         trace.start_destination()
 
         try:
@@ -253,7 +257,8 @@ class ZenodoPublisher:
                 reason=str(exc),
                 phase=trace.current_phase or "generate_state_files",
             )
-            trace.failure("generate_state_files", error=exc)
+            if not trace.result.failures:
+                trace.failure("generate_state_files", error=exc)
             trace.finish_destination("FAILED")
             result = trace.result.as_dict()
             result.update(
@@ -355,16 +360,19 @@ class ZenodoPublisher:
     # FASE 0 REMOTA: DETECCIÓN DE BORRADORES CONFLICTIVOS
     # =====================================================================
 
-    def assert_no_conflicting_draft(self, conceptrecid: int) -> None:
+    def assert_no_conflicting_draft(
+        self, conceptrecid: int, *, deposition_id: Optional[int] = None,
+        local_hashes: Optional[Dict[str, str]] = None,
+    ) -> Optional[int]:
         """
         Antes de crear una nueva versión, comprueba los depósitos del usuario.
 
-        Si existe un borrador asociado al mismo conceptrecid:
-          - NO lo borra automáticamente;
-          - NO crea otra versión;
-          - ABORTA y muestra el ID para revisión/eliminación manual.
+        Nunca borra un borrador. La politica predeterminada bloquea conflictos.
+        Un proyecto puede habilitar la reanudacion de un unico borrador propio
+        con metadatos heredados y solo archivos previstos en el conjunto local.
         """
         print("🔍 Comprobando que no exista un borrador conflictivo en Zenodo...")
+        self._resumed_draft_id = None
 
         try:
             deposits = self.client._request(
@@ -417,6 +425,14 @@ class ZenodoPublisher:
             )
 
         if conflicts:
+            if (self.resume_own_draft and len(conflicts) == 1
+                    and deposition_id is not None and local_hashes is not None):
+                draft_id = int(conflicts[0]['id'])
+                self._validate_resumable_draft(
+                    deposition_id, draft_id, conceptrecid, local_hashes)
+                self._resumed_draft_id = draft_id
+                print(f"Zenodo: se reanudara el borrador propio {draft_id}; no se borra ni se crea otro.")
+                return draft_id
             print()
             print("❌ BORRADOR CONFLICTIVO DETECTADO EN ZENODO")
 
@@ -435,6 +451,37 @@ class ZenodoPublisher:
             )
 
         print("✅ No existe ningún borrador conflictivo para este concepto.")
+        return None
+
+    def _validate_resumable_draft(
+        self, published_id: int, draft_id: int, conceptrecid: int,
+        local_hashes: Dict[str, str],
+    ) -> None:
+        published = self.client.get_deposition(published_id)
+        draft = self.client.get_deposition(draft_id)
+        if (draft_id == published_id or str(draft.get('id')) != str(draft_id)
+                or str(published.get('id')) != str(published_id)
+                or draft.get('state') != 'unsubmitted' or draft.get('submitted') is not False
+                or published.get('state') != 'done' or published.get('submitted') is not True):
+            raise RuntimeError('No se reanuda: el deposito no es un borrador nuevo sin publicar.')
+        if any(str(dep.get('conceptrecid')) != str(conceptrecid) for dep in (published, draft)):
+            raise RuntimeError('No se reanuda: el borrador y la publicacion no pertenecen al mismo concepto.')
+        if (published.get('owner') is None or draft.get('owner') is None
+                or str(published['owner']) != str(draft['owner'])):
+            raise RuntimeError('No se reanuda: no se ha verificado el mismo propietario.')
+        # These fields are assigned by Zenodo to the unpublished version.
+        inherited = lambda dep: {k: v for k, v in dep.get('metadata', {}).items()
+                                 if k not in ('doi', 'prereserve_doi', 'publication_date')}
+        published_metadata, draft_metadata = inherited(published), inherited(draft)
+        if (not published_metadata.get('title') or not published_metadata.get('creators')
+                or published_metadata != draft_metadata):
+            raise RuntimeError('No se reanuda: hay cambios propios en los metadatos del borrador. Reviselo manualmente.')
+        files = self.client._request('GET', f'deposit/depositions/{draft_id}/files')
+        if not isinstance(files, list):
+            raise RuntimeError('No se reanuda: Zenodo no devolvio una lista verificable de archivos.')
+        names = [f.get('filename') or f.get('key') or f.get('name') for f in files]
+        if any(not name or name not in local_hashes for name in names) or len(names) != len(set(names)):
+            raise RuntimeError('No se reanuda: el borrador contiene archivos no previstos en el conjunto local. No se borrara ninguno.')
 
     # =====================================================================
     # FASE 2: PUBLICACIÓN
@@ -564,6 +611,7 @@ class ZenodoPublisher:
                     self._verify_published_complete(conceptrecid, local_hashes)
                     trace.kv("resultado", "publicacion actual coincide con local")
 
+                trace.result.details.update(url=f"https://zenodo.org/records/{deposition_id}", publication_status='UNCHANGED')
                 trace.finish_destination("OK")
                 result = trace.result.as_dict()
                 result.update(
@@ -579,16 +627,19 @@ class ZenodoPublisher:
             # 3. BARRERA DE SEGURIDAD REMOTA
             # -------------------------------------------------------------
             with trace.phase("barrera borradores"):
-                self.assert_no_conflicting_draft(conceptrecid)
+                existing_draft_id = self.assert_no_conflicting_draft(
+                    conceptrecid, deposition_id=deposition_id, local_hashes=local_hashes)
 
             # -------------------------------------------------------------
             # 4. CREAR NUEVA VERSIÓN Y OBTENER EL BORRADOR REAL
             # -------------------------------------------------------------
             with trace.phase("creacion version/deposicion"):
-                new_deposition_id = self._create_new_version(
-                    deposition_id=deposition_id,
-                    conceptrecid=conceptrecid,
-                )
+                new_deposition_id = existing_draft_id
+                if new_deposition_id is None:
+                    new_deposition_id = self._create_new_version(
+                        deposition_id=deposition_id,
+                        conceptrecid=conceptrecid,
+                    )
                 trace.kv("borrador nueva version", new_deposition_id)
 
             # -------------------------------------------------------------
@@ -686,6 +737,8 @@ class ZenodoPublisher:
                 )
                 with open(remote_file, "w", encoding="utf-8") as f:
                     json.dump(verified_remote_state, f, indent=2, ensure_ascii=False)
+                from .DocumentRegistry import capture_published
+                capture_published(Path.cwd(), self.client.get_deposition(new_deposition_id), pdf_dir)
                 trace.kv("resultado", "ultima version publicada coincide con local")
                 trace.file("ESCRITO", remote_file.name)
 
@@ -702,7 +755,8 @@ class ZenodoPublisher:
                     reason=str(exc),
                     phase=trace.current_phase or "publish_from_state",
                 )
-            trace.failure("publish_from_state", error=exc)
+            if not trace.result.failures:
+                trace.failure("publish_from_state", error=exc)
             trace.finish_destination(status)
             result = trace.result.as_dict()
             result.update(
@@ -715,6 +769,7 @@ class ZenodoPublisher:
             return result
 
         self._clear_pending_state(pdf_dir)
+        trace.result.details.update(url=url, publication_status='PUBLISHED')
         trace.finish_destination("OK")
         result = trace.result.as_dict()
         result.update(
@@ -841,6 +896,10 @@ class ZenodoPublisher:
         uploaded: List[str] = []
 
         draft_files = self.client.list_files(new_deposition_id)
+        if self._resumed_draft_id == new_deposition_id and any(
+                (f.get('filename') or f.get('key') or f.get('name')) not in local_hashes
+                for f in draft_files):
+            raise RuntimeError('El borrador reanudado ha cambiado y contiene archivos ajenos. No se borrara ninguno.')
 
         # Eliminar sobrantes o archivos cuyo contenido difiere.
         delete_progress = ProgressBar("ZENODO borrador limpieza", len(draft_files))
@@ -1150,6 +1209,8 @@ class ZenodoPublisher:
         reducido a ES/EN y archivos generales para no forzar tráfico masivo.
         """
         if not path.is_file() or path.suffix.lower() != ".pdf":
+            return False
+        if is_internal_document(path):
             return False
 
         if any(
@@ -1688,7 +1749,7 @@ class ZenodoPublisher:
             raise RuntimeError(
                 "El conjunto Zenodo tiene demasiados archivos: "
                 f"{len(files)} > {self.zenodo_max_files}. "
-                "Zenodo permite un mÃ¡ximo de 100 archivos por registro; "
+                "Zenodo permite un máximo de 100 archivos por registro; "
                 "reduzca el conjunto ES_/EN_ o empaquete archivos antes de publicar."
             )
 
@@ -1869,7 +1930,9 @@ class ZenodoPublisher:
             for lang in groups
         }
 
-        for old_zip in sorted(zenodo_dir.glob(f"{project_name}_*.zip")):
+        for old_zip in sorted(zenodo_dir.glob("*.zip")):
+            if not old_zip.name.casefold().startswith(f"{project_name}_".casefold()):
+                continue
             if old_zip.name not in expected:
                 old_zip.unlink()
                 changed.append(old_zip.name)

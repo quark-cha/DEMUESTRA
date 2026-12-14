@@ -1,4 +1,7 @@
+from dataclasses import replace
 import json
+from fractions import Fraction
+import math
 
 import re
 
@@ -10,7 +13,9 @@ from pathlib import Path
 
 try:
 
-    from .formal_ast import Ast
+    from .formal_ast import Ast, parse_formula, LatexLexer
+    from .formal import FormalGraph
+    from . import formal_polynomial as polynomial
 
     from .formal_semantic import FunctionType, LeanExpressionEmitter, SemanticAnalyzer
 
@@ -18,7 +23,9 @@ try:
 
 except ImportError:
 
-    from PackPublica_formal_ast import Ast
+    from PackPublica_formal_ast import Ast, parse_formula, LatexLexer
+    from PackPublica_formal import FormalGraph
+    import PackPublica_formal_polynomial as polynomial
 
     from PackPublica_formal_semantic import FunctionType, LeanExpressionEmitter, SemanticAnalyzer
 
@@ -88,6 +95,16 @@ class LeanBackend:
 
         self._register_representation_values()
 
+        self.standard_functions, self.standard_function_sources = self._discover_standard_functions()
+
+        self.native_real_functions = {}
+        for name, native in {"sin":"Real.sin", "cos":"Real.cos", "log":"Real.log"}.items():
+            signature = self.symbols.functions.get(name)
+            if (signature is not None and signature.result == "Real" and len(signature.arguments)==1
+                    and signature.arguments[0] in {"Nat","Int","Real"}
+                    and any("\\"+name in f.source for item in self.nodes for f in item.source.formulas)):
+                self.native_real_functions[name] = native
+
         self.predicate_definitions = {}
 
         self.text_definitions = {}
@@ -106,6 +123,14 @@ class LeanBackend:
         self.coordinate_definitions = self._discover_coordinate_definitions()
         self.transversal_maps = self._discover_transversal_maps()
         self.scoped_text_coordinates = self._discover_scoped_text_coordinates()
+        self.correspondence_abbreviations = self._discover_correspondence_abbreviations()
+        self.correspondence_consumers = {
+            item.source.node_id: [specification for dependency in item.source.deps
+                for specification in self.correspondence_abbreviations.get(dependency, ())]
+            for item in self.nodes
+        }
+        self.consumer_bindings = {}
+        self.scoped_value_bindings, self.scoped_value_sources = self._discover_scoped_value_bindings()
         self.active_node = None
 
         self.equivalence_specs = {}
@@ -394,6 +419,25 @@ class LeanBackend:
 
         ]
 
+        # A typed conditioned quantity preserves both operands of the bar.
+        # Laws of a probability kernel remain explicit source assumptions.
+        lines.extend(["structure ConditionedValue (α β : Type) where",
+                      "  value : α", "  condition : β", ""])
+        for target_node, specifications in self.correspondence_abbreviations.items():
+            for specification in specifications:
+                lines.append("-- DEMUESTRA_SOURCE_ABBREVIATION: " + json.dumps({
+                    "node": target_node, "source": specification["source"],
+                    "domain": specification["domain"],
+                    "scope": "EXPLICIT_CORRESPONDING_POINTS",
+                    "inverse_preserved": specification["inverse"] is not None,
+                    "consumers": [name for name, specs in self.correspondence_consumers.items() if specification in specs],
+                }, ensure_ascii=False))
+        for record in self.scoped_value_sources:
+            lines.append("-- DEMUESTRA_SCOPED_VALUE: " + json.dumps(record, ensure_ascii=False))
+        for record in getattr(self, "standard_function_sources", []):
+            lines.append("-- DEMUESTRA_STANDARD_FUNCTION: " + json.dumps(record, ensure_ascii=False))
+        lines.extend(self._standard_function_declarations())
+        lines.extend(self._laplace_declarations())
         lines.extend(self._context_declaration())
         lines.extend(self._transversal_map_declarations())
         lines.extend(self._coordinate_declarations())
@@ -653,6 +697,18 @@ class LeanBackend:
                 )
 
                 source_name = f"Node_{node_name}_source_{index} ctx"
+                for prefix_index, prefix_formula in enumerate(self._source_chain_prefixes(formula), start=1):
+                    prefix_type, prefix_expr = self._source_translation(item, prefix_formula)
+                    if prefix_type != "Prop":
+                        raise LeanBackendError("Una consecuencia de cadena debe ser una proposición")
+                    obligation = f"SourceChain_{node_name}_{index}_{prefix_index}"
+                    lines.append(f"def {obligation} (ctx : FormalContext) : Prop := ({prefix_expr})")
+                    lines.append("-- DEMUESTRA_SOURCE_CHAIN_OBLIGATION: " + json.dumps({
+                        "node":node.node_id,"formula":index,"prefix":prefix_index,
+                        "location":formula.location,"source":formula.source,"expression":prefix_expr,
+                        "lean_definition":obligation,"role":"INTERMEDIATE_SOURCE_CONSEQUENCE",
+                        "status":"NOT_CERTIFIED","used_as_hypothesis":False},ensure_ascii=False))
+
 
                 if formula.is_display:
 
@@ -878,6 +934,11 @@ class LeanBackend:
 
             )
 
+            if self.value_definitions and self._reflexive_definition_proof(self._strip_outer_parentheses(body)):
+                # An explicit definition unfolds in the kernel; do not assume
+                # its own defining equation as a separate proof hypothesis.
+                exact_definitions = ()
+
             inherited_definitions = self._inherited_definition_dependencies(
                 item, body, node_bodies,
             )
@@ -1020,6 +1081,16 @@ class LeanBackend:
 
             assertion_statuses[node.node_id] = (construction_status, proof_status)
 
+            if (node.node_id in self.correspondence_abbreviations
+                    and proof_status in {"VERIFICADA", "VERIFICADA_ESTRUCTURAL"}):
+                retained = self._emit_partial_derivations(
+                    lines, node_name, hypotheses if effective_deps else "", self._literal_claim_body(item, body),
+                    decompositions if effective_deps else [], effective_deps,
+                    node_clause_bodies,
+                )
+                lines.append("-- DEMUESTRA_RETAINED_PARTIAL_PROOFS: " + json.dumps({
+                    "node": node.node_id, "theorems": retained,
+                }, ensure_ascii=False))
             if proof_status == "NO_DETERMINADO":
                 partial_proofs = self._emit_partial_derivations(
                     lines, node_name, hypotheses if effective_deps else "", body,
@@ -1287,6 +1358,9 @@ class LeanBackend:
         for name, (_, _, expression) in self.predicate_definitions.items():
             if f"Derived_{self._name(name)} ctx" in body:
                 used.update(re.findall(r"ctx\.([A-Za-z0-9_]+)", expression))
+        consumer = getattr(self, "consumer_bindings", {}).get(item.source.node_id)
+        if consumer:
+            used.add(self._field_name(consumer["domain"], None))
         visited = {item.source.node_id}
         result = []
         def visit(node_id):
@@ -1650,7 +1724,23 @@ class LeanBackend:
                         break
 
         if proof is None:
-
+            proof = self._logical_dependency_proof(target, candidates)
+        if proof is None:
+            proof = self._closed_polynomial_proof(node_name)
+        if proof is None:
+            proof = self._complex_real_expansion_proof(node_name)
+        if proof is None:
+            proof = self._nonnegative_unit_square_proof(node_name)
+        if proof is None:
+            proof = self._laplace_proof(node_name)
+        if proof is None:
+            proof = self._finite_polynomial_limit_proof(node_name)
+        if proof is None:
+            proof = self._constant_over_real_at_top_proof(node_name)
+        if proof is None:
+            support = self._correspondence_support(node_name, candidates)
+            proof = self._scoped_dependency_proof(target, [*candidates, *support])
+        if proof is None:
             return False
 
         separator = " " if hypotheses else ""
@@ -1688,16 +1778,547 @@ class LeanBackend:
 
 
 
+    @classmethod
+    def _logical_dependency_proof(cls, target, candidates):
+        """Compose explicit antecedents; never assume a conclusion or a graph edge.
+
+        Produces ordinary Lean proof terms for conjunction, implication,
+        equivalence and equality. A bounded search miss is not a refutation.
+        Author: Víctor Estrada Díaz. https://estradad.es/licencia.php
+        """
+        def split(value, operator):
+            depth = 0
+            for index, char in enumerate(value):
+                if char in '([{⟨':
+                    depth += 1
+                elif char in ')]}⟩':
+                    depth -= 1
+                if depth == 0 and value.startswith(operator, index):
+                    return value[:index], value[index + len(operator):]
+            return None
+
+        def parse(value):
+            value = cls._strip_outer_parentheses(value)
+            # A binder's entire body belongs to its scope; do not split it.
+            if value.startswith(('∀ ', '∃ ', 'fun ', 'let ')):
+                return ('atom', value)
+            for operator, tag in ((' ↔ ', 'iff'), (' → ', 'imp'),
+                                  (' ∧ ', 'and'), (' = ', 'eq')):
+                sides = split(value, operator)
+                if sides is not None:
+                    return (tag, parse(sides[0]), parse(sides[1]))
+            if value.startswith('¬'):
+                return ('imp', parse(value[1:]), ('atom', 'False'))
+            return ('atom', value)
+
+        def known_term(goal, facts, depth=0):
+            if goal in facts:
+                return facts[goal]
+            if depth > 12:
+                return None
+            if goal[0] == 'and':
+                left = known_term(goal[1], facts, depth + 1)
+                right = known_term(goal[2], facts, depth + 1)
+                if left is not None and right is not None:
+                    return f'And.intro ({left}) ({right})'
+            if goal[0] == 'eq' and goal[1] == goal[2]:
+                return 'Eq.refl _'
+            return None
+
+        def close(seeds):
+            facts = dict(seeds)
+            for _ in range(32):
+                changed = False
+
+                def add(goal, term):
+                    nonlocal changed
+                    if goal not in facts and len(facts) < 256 and len(term) < 16384:
+                        facts[goal] = term
+                        changed = True
+
+                for goal, term in tuple(facts.items()):
+                    if goal[0] == 'and':
+                        add(goal[1], f'({term}).1')
+                        add(goal[2], f'({term}).2')
+                    elif goal[0] == 'iff':
+                        add(('imp', goal[1], goal[2]), f'({term}).mp')
+                        add(('imp', goal[2], goal[1]), f'({term}).mpr')
+                    elif goal[0] == 'imp':
+                        premise = known_term(goal[1], facts)
+                        if premise is not None:
+                            add(goal[2], f'({term}) ({premise})')
+                    elif goal[0] == 'eq':
+                        add(('eq', goal[2], goal[1]), f'Eq.symm ({term})')
+                # Equality transitivity uses only endpoints already established.
+                equalities = [(g, t) for g, t in facts.items() if g[0] == 'eq'][:64]
+                for left, left_term in equalities:
+                    for right, right_term in equalities:
+                        if left[2] == right[1]:
+                            add(('eq', left[1], right[2]),
+                                f'Eq.trans ({left_term}) ({right_term})')
+                if not changed:
+                    break
+            return facts
+
+        def prove(goal, seeds, depth=0):
+            if depth > 12:
+                return None
+            facts = close(seeds)
+            term = known_term(goal, facts)
+            if term is not None:
+                return term
+            if goal[0] == 'imp':
+                name = f'h_logic_{depth}'
+                extended = dict(facts)
+                extended[goal[1]] = name
+                result = prove(goal[2], extended, depth + 1)
+                if result is not None:
+                    return f'fun {name} => ({result})'
+            if goal[0] in {'and', 'iff'}:
+                left_goal, right_goal = goal[1], goal[2]
+                if goal[0] == 'iff':
+                    left_goal = ('imp', goal[1], goal[2])
+                    right_goal = ('imp', goal[2], goal[1])
+                left = prove(left_goal, facts, depth + 1)
+                right = prove(right_goal, facts, depth + 1)
+                if left is not None and right is not None:
+                    constructor = 'And.intro' if goal[0] == 'and' else 'Iff.intro'
+                    return f'{constructor} ({left}) ({right})'
+            return None
+
+        seeds = {}
+        for proposition, reference in candidates:
+            seeds.setdefault(parse(proposition), reference)
+        term = prove(parse(target), seeds)
+        return [f'  exact {term}'] if term is not None else None
+
+
+    def _expand_polynomial_ast(self, ast, substitutions=None, used=None):
+        substitutions = substitutions or {}
+        used = used if used is not None else set()
+        if ast in substitutions:
+            return self._expand_polynomial_ast(substitutions[ast], substitutions, used)
+        name = self.emitter._symbolic_name(ast)
+        if name in self.value_definitions:
+            used.add(name)
+            return self._expand_polynomial_ast(self.value_definitions[name][1], substitutions, used)
+        if ast.kind == "derivative":
+            from_ast = ast
+            try:
+                from .formal_ast import expand_derivative
+            except ImportError:
+                from PackPublica_formal_ast import expand_derivative
+            expanded = expand_derivative(from_ast)
+            if expanded is not None:
+                return self._expand_polynomial_ast(expanded, substitutions, used)
+        return Ast(ast.kind, ast.value, tuple(self._expand_polynomial_ast(c, substitutions, used)
+            if isinstance(c, Ast) else c for c in ast.children))
+
+    def _nonnegative_unit_square_proof(self, node_name):
+        """Exact ordered-real lemma: x≥0 and x²=1 imply x=1."""
+        item = next((i for i in self.nodes if self._name(i.source.node_id) == node_name), None)
+        if item is None or len(item.claims) != 1:
+            return None
+        ast = self._normalize_formula_ast(item.claims[0].ast)
+        if ast.kind != "binary" or ast.value != "IMPLIES":
+            return None
+        nonnegative, rest = ast.children
+        if rest.kind != "binary" or rest.value != "IMPLIES":
+            return None
+        square, goal = rest.children
+        zero, one, two = Ast("number", "0"), Ast("number", "1"), Ast("number", "2")
+        if goal.kind != "binary" or goal.value != "EQ" or goal.children[1] != one:
+            return None
+        value = goal.children[0]
+        if (nonnegative != Ast("binary", "LE", (zero,value))
+                or square != Ast("binary", "EQ", (Ast("power",None,(value,two)),one))
+                or SemanticAnalyzer(self.symbols).analyze(value) != "Real"):
+            return None
+        return ["  intro h_nonnegative h_unit_square",
+                "  rcases sq_eq_one_iff.mp h_unit_square with h_positive | h_negative",
+                "  · exact h_positive",
+                "  · exfalso; linarith"]
+
+    def _complex_real_expansion_proof(self, node_name):
+        """Strict real/complex algebra templates; all proofs are checked by Lean."""
+        item = next((i for i in self.nodes if self._name(i.source.node_id)==node_name),None)
+        if item is None or len(item.claims)!=1:
+            return None
+        actual=self._normalize_formula_ast(item.claims[0].ast)
+        types={"aaMeta":"Real","bbMeta":"Real","uuMeta":"Real","vvMeta":"Real",
+               "qqMeta":"Real","ttMeta":"Real","ssMeta":"Real","zzMeta":"Complex"}
+        quotient=r"(aaMeta-i*bbMeta)/(uuMeta+i*vvMeta)"
+        square_sum=r"aaMeta^2+bbMeta^2"
+        den=r"uuMeta^2+vvMeta^2"
+        patterns=[
+            ("order_exclusion",r"ssMeta\ge0\Rightarrow aaMeta^2+bbMeta^2=0\Rightarrow(ssMeta>0\Rightarrow aaMeta^2+bbMeta^2>0)\Rightarrow ssMeta=0"),
+            ("one_component",r"(aaMeta\ne0\lor bbMeta\ne0)\iff aaMeta^2+bbMeta^2>0"),
+            ("conjugate",r"(aaMeta*uuMeta-bbMeta*vvMeta)^2+(aaMeta*vvMeta+bbMeta*uuMeta)^2=(aaMeta^2+bbMeta^2)*(uuMeta^2+vvMeta^2)"),
+            ("squares",square_sum+r"=0\iff(aaMeta=0\land bbMeta=0)"),
+            ("parts",quotient+r"=(aaMeta*uuMeta-bbMeta*vvMeta)/("+den+r")-i*((aaMeta*vvMeta+bbMeta*uuMeta)/("+den+r"))"),
+            ("norm",r"|"+quotient+r"|^2=("+square_sum+r")/("+den+r")"),
+            ("value_norm",r"zzMeta="+quotient+r"\Rightarrow |zzMeta|^2=("+square_sum+r")/("+den+r")"),
+            ("zero",r"zzMeta="+quotient+r"\Rightarrow("+den+r">0\Rightarrow(zzMeta=0\iff(aaMeta=0\land bbMeta=0)))"),
+            ("nonzero",r"zzMeta="+quotient+r"\Rightarrow("+den+r">0\Rightarrow(zzMeta\ne0\iff "+square_sum+r">0))"),
+            ("power",r"ssMeta<1\Rightarrow 2^(1-ssMeta)>1"),
+            ("denominator",r"qqMeta>1\Rightarrow(1-qqMeta*\cos(ttMeta))^2+(qqMeta*\sin(ttMeta))^2>0"),
+        ]
+        def match(pattern,value,bindings):
+            if pattern.kind=="identifier" and pattern.value in types:
+                name=pattern.value
+                if name in bindings:
+                    return bindings[name]==value
+                kind=SemanticAnalyzer(self.symbols).analyze(value)
+                if (types[name]=="Real" and kind not in {"Nat","Int","Real"}) or (types[name]=="Complex" and kind!="Complex"):
+                    return False
+                bindings[name]=value;return True
+            return (pattern.kind==value.kind and pattern.value==value.value and len(pattern.children)==len(value.children)
+                    and all(match(a,b,bindings) for a,b in zip(pattern.children,value.children)))
+        for tag,source in patterns:
+            bindings={}
+            if not match(self._normalize_formula_ast(parse_formula(source)),actual,bindings):
+                continue
+            def real(name):return "("+self.emitter.emit(bindings[name])+" : ℝ)"
+            if tag=="order_exclusion":
+                return [
+                    "  intro h_nonnegative h_sum_zero h_exclusion",
+                    "  by_contra h_nonzero",
+                    f"  have h_positive : (0 : ℝ) < {real('ssMeta')} := lt_of_le_of_ne h_nonnegative (Ne.symm h_nonzero)",
+                    "  have h_impossible : (0 : ℝ) < 0 := by",
+                    "    simpa only [h_sum_zero] using (h_exclusion h_positive)",
+                    "  exact (lt_irrefl (0 : ℝ)) h_impossible",
+                ]
+            if tag=="conjugate":return ["  ring"]
+            if tag=="power":
+                return ["  intro h_exponent", "  exact Real.one_lt_rpow (by norm_num) (by linarith)"]
+            if tag=="denominator":
+                q,t=real("qqMeta"),real("ttMeta")
+                return ["  intro hq",
+                    f"  have htrig := Real.sin_sq_add_cos_sq {t}",
+                    f"  have hid : (1-{q}*Real.cos {t})^2+({q}*Real.sin {t})^2 = ({q}-1)^2+2*{q}*(1-Real.cos {t}) := by",
+                    f"    linear_combination ({q}^2) * htrig",
+                    f"  have hbase : 0 < ({q}-1)^2 := sq_pos_of_pos (by linarith)",
+                    f"  have hextra : 0 ≤ 2*{q}*(1-Real.cos {t}) := mul_nonneg (by positivity) (sub_nonneg.mpr (Real.cos_le_one {t}))",
+                    "  rw [hid]", "  exact add_pos_of_pos_of_nonneg hbase hextra"]
+            a,b=real("aaMeta"),real("bbMeta")
+            squares=f"(by simpa only [pow_two] using (mul_self_add_mul_self_eq_zero (a := {a}) (b := {b})))"
+            if tag=="squares":return ["  exact "+squares]
+            if tag=="one_component":
+                return ["  constructor", "  · rintro (ha | hb)",
+                        f"    · exact add_pos_of_pos_of_nonneg (sq_pos_of_ne_zero ha) (sq_nonneg {b})",
+                        f"    · exact add_pos_of_nonneg_of_pos (sq_nonneg {a}) (sq_pos_of_ne_zero hb)",
+                        "  · intro hp", f"    by_cases ha : {a}=0",
+                        "    · right; intro hb; simp [ha,hb] at hp", "    · exact Or.inl ha"]
+            if tag=="parts":
+                return ["  apply Complex.ext <;> simp only [Complex.div_re, Complex.div_im, Complex.normSq_apply, Complex.sub_re, Complex.sub_im, Complex.add_re, Complex.add_im, Complex.mul_re, Complex.mul_im, Complex.ofReal_re, Complex.ofReal_im, Complex.I_re, Complex.I_im, zero_mul, mul_zero, one_mul, mul_one, zero_add, add_zero, sub_zero, zero_sub, pow_two] <;> ring"]
+            if tag in {"norm","value_norm"}:
+                prefix=["  intro h_value", "  rw [h_value]"] if tag=="value_norm" else []
+                return prefix+["  rw [Complex.sq_norm, Complex.normSq_div]",
+                    "  simp [Complex.normSq_apply, Complex.mul_re, Complex.mul_im, pow_two]"]
+            u,v=real("uuMeta"),real("vvMeta")
+            num=f"(({a} : ℂ)-Complex.I*({b} : ℂ))"
+            denominator=f"(({u} : ℂ)+Complex.I*({v} : ℂ))"
+            lines=["  intro h_value h_positive", "  rw [h_value]",
+                f"  have h_den : {denominator} ≠ 0 := by",
+                "    intro h_zero",
+                f"    have hp : {u}=0 ∧ {v}=0 := by simpa [Complex.ext_iff, Complex.mul_re, Complex.mul_im] using h_zero",
+                "    rcases hp with ⟨hu,hv⟩", "    simp [hu,hv] at h_positive",
+                f"  have h_zero_iff : {num}/{denominator}=0 ↔ ({a}=0 ∧ {b}=0) := by",
+                "    constructor", "    · intro hz",
+                "      have hn := (div_eq_zero_iff.mp hz).resolve_right h_den",
+                "      simpa [Complex.ext_iff, Complex.mul_re, Complex.mul_im] using hn",
+                "    · rintro ⟨ha,hb⟩; simp [ha,hb]"]
+            if tag=="zero":return lines+["  exact h_zero_iff"]
+            return lines+[
+                f"  have h_squares : {a}^2+{b}^2=0 ↔ ({a}=0 ∧ {b}=0) := "+squares,
+                "  constructor", "  · intro hn",
+                f"    have h_nonnegative : 0 ≤ {a}^2+{b}^2 := add_nonneg (sq_nonneg _) (sq_nonneg _)",
+                f"    have h_ne : {a}^2+{b}^2 ≠ 0 := by intro hz; exact hn (h_zero_iff.mpr (h_squares.mp hz))",
+                "    exact lt_of_le_of_ne h_nonnegative (Ne.symm h_ne)", "  · intro hp hz", "    rcases h_zero_iff.mp hz with ⟨ha,hb⟩", "    simp [ha,hb] at hp"]
+        return None
+
+    def _closed_polynomial_proof(self, node_name):
+        item = next((i for i in self.nodes if self._name(i.source.node_id) == node_name), None)
+        if item is None or len(item.claims) != 1:
+            return None
+        if (item.source.node_id in self.correspondence_abbreviations
+                or getattr(self, "consumer_bindings", {}).get(item.source.node_id)):
+            return None
+        ast = self._normalize_formula_ast(item.claims[0].ast)
+        if ast.kind == "binary" and ast.value == "IFF":
+            left, right = ast.children
+            if not all(a.kind == "binary" and a.value == "EQ" for a in (left,right)):
+                return None
+            try:
+                a = polynomial.difference(*left.children)
+                b = polynomial.difference(*right.children)
+                ratio = polynomial.proportional(b,a)
+            except (polynomial.NotPolynomial, ValueError, ZeroDivisionError):
+                return None
+            if ratio is None or ratio == 0:
+                return None
+            return ["  constructor", "  · intro h_polynomial_equivalence",
+                    f"    linear_combination ({polynomial.lean_fraction(ratio)}) * h_polynomial_equivalence",
+                    "  · intro h_polynomial_equivalence",
+                    f"    linear_combination ({polynomial.lean_fraction(1/ratio)}) * h_polynomial_equivalence"]
+        assumptions = []
+        while ast.kind == "binary" and ast.value == "IMPLIES" and len(assumptions) < 4:
+            assumptions.append(ast.children[0]);ast = ast.children[1]
+        if ast.kind != "binary" or ast.value != "EQ":
+            return None
+        if any(h.kind != "binary" or h.value != "EQ" for h in assumptions):
+            return None
+        substitutions, rewriting = {}, []
+        def occurs(a, b):
+            return a == b or any(occurs(a,c) for c in b.children if isinstance(c, Ast))
+        for index,h in enumerate(assumptions):
+            left,right = h.children
+            if (left.kind == "identifier" and left.value not in self.value_definitions
+                    and not occurs(left,right)):
+                substitutions[left] = right;rewriting.append(index)
+        used = set()
+        try:
+            goal = [self._expand_polynomial_ast(c, substitutions, used) for c in ast.children]
+            residual = polynomial.difference(*goal)
+            scalar = None
+            if residual:
+                for index,h in enumerate(assumptions):
+                    difference = polynomial.difference(*(self._expand_polynomial_ast(c,substitutions,used)
+                                                       for c in h.children))
+                    ratio = polynomial.proportional(residual,difference)
+                    if ratio is not None:
+                        scalar = index,ratio;break
+                if scalar is None:
+                    return None
+        except (polynomial.NotPolynomial, ValueError, ZeroDivisionError, RecursionError):
+            return None
+        lines = []
+        if assumptions:
+            lines.append("  intro " + " ".join(f"h_poly_{i}" for i in range(len(assumptions))))
+        if used:
+            lines.append("  dsimp only [" + ", ".join("Derived_"+self._name(n) for n in used) + "] at *")
+        if rewriting:
+            lines.append("  simp only ["+", ".join(f"h_poly_{i}" for i in rewriting)+"] at *")
+        lines.append("  ring" if scalar is None else
+            f"  linear_combination ({polynomial.lean_fraction(scalar[1])}) * h_poly_{scalar[0]}")
+        return lines
+
+    def _simplify_continuous_expression(self, node):
+        children = tuple(self._simplify_continuous_expression(c) if isinstance(c,Ast) else c for c in node.children)
+        node = Ast(node.kind,node.value,children)
+        if node.kind == "binary" and node.value == "MINUS" and children[0] == children[1]:
+            return Ast("number","0")
+        if node.kind == "binary" and node.value in {"MUL","DIV"}:
+            for candidate in (children if node.value == "MUL" else children[:1]):
+                try:
+                    if not polynomial.polynomial(candidate):
+                        return Ast("number","0")
+                except polynomial.NotPolynomial:
+                    pass
+        if node.kind == "call" and node.value == "sqrt":
+            try:
+                value = polynomial.polynomial(children[0])
+                if not value:
+                    return Ast("number","0")
+                if set(value) == {frozenset()}:
+                    c = value[frozenset()]
+                    if c <= 0:
+                        return Ast("number","0")
+                    a,b = math.isqrt(c.numerator),math.isqrt(c.denominator)
+                    if a*a == c.numerator and b*b == c.denominator:
+                        return Ast("binary","DIV",(Ast("number",str(a)),Ast("number",str(b))))
+            except polynomial.NotPolynomial:
+                pass
+        return node
+
+    def _constant_over_real_at_top_proof(self, node_name):
+        """Use the actual Mathlib limit of C/x; never replace a limit by a value."""
+        item = next((i for i in self.nodes if self._name(i.source.node_id) == node_name), None)
+        if item is None or len(item.claims) != 1:
+            return None
+        ast = self._normalize_formula_ast(item.claims[0].ast)
+        if ast.kind != "converges":
+            return None
+        variable, point, expression, result = ast.children
+        if (variable.kind != "identifier" or self.symbols.values.get(variable.value) != "Real"
+                or point.kind != "constant" or point.value != "INFINITY"
+                or expression.kind != "binary" or expression.value != "DIV"
+                or expression.children[1] != variable or result.kind != "number" or result.value != "0"):
+            return None
+        numerator = expression.children[0]
+        def contains_variable(node):
+            return node == variable or any(contains_variable(c) for c in node.children if isinstance(c,Ast))
+        if contains_variable(numerator):
+            return None
+        if SemanticAnalyzer(self.symbols).analyze(numerator) not in {"Nat", "Int", "Real"}:
+            return None
+        value = self.emitter.emit(numerator)
+        name = self._name(variable.value)
+        return [f"  exact (tendsto_const_nhds : Filter.Tendsto (fun _ : ℝ => ({value} : ℝ)) Filter.atTop (nhds ({value} : ℝ))).div_atTop (Filter.tendsto_id : Filter.Tendsto (fun {name} : ℝ => {name}) Filter.atTop Filter.atTop)"]
+
+    def _finite_polynomial_limit_proof(self, node_name):
+        item = next((i for i in self.nodes if self._name(i.source.node_id) == node_name), None)
+        if item is None or len(item.claims) != 1:
+            return None
+        ast = self._normalize_formula_ast(item.claims[0].ast)
+        if ast.kind != "converges":
+            return None
+        variable, point, expression, result = ast.children
+        if variable.kind != "identifier" or point.kind != "number":
+            return None
+        if self.symbols.values.get(variable.value) != "Real":
+            return None
+        simplified = self._simplify_continuous_expression(expression)
+        def continuous_shape(node):
+            if node.kind in {"number","identifier","subscript"}:
+                return True
+            if node.kind == "call":
+                return node.value == "sqrt" and len(node.children) == 1 and continuous_shape(node.children[0])
+            if node.kind == "binary" and node.value == "DIV":
+                try:
+                    denominator = polynomial.polynomial(node.children[1])
+                    return set(denominator) == {frozenset()} and continuous_shape(node.children[0])
+                except polynomial.NotPolynomial:
+                    return False
+            if node.kind == "binary" and node.value in {"PLUS","MINUS","MUL"}:
+                return all(continuous_shape(c) for c in node.children)
+            if node.kind == "unary" and node.value == "NEG":
+                return continuous_shape(node.children[0])
+            if node.kind == "power" and node.children[1].kind == "number" and str(node.children[1].value).isdigit():
+                return continuous_shape(node.children[0])
+            return False
+        if not continuous_shape(simplified):
+            return None
+        try:
+            value = self._simplify_continuous_expression(self._replace_ast(expression, {variable: point}))
+            if polynomial.difference(value, result):
+                return None
+        except (polynomial.NotPolynomial, ValueError, ZeroDivisionError):
+            return None
+        name = self._name(variable.value)
+        self.emitter.bound.add(variable.value)
+        try:
+            body = self.emitter.emit(expression)
+            simple_body = self.emitter.emit(simplified)
+        finally:
+            self.emitter.bound.discard(variable.value)
+        target,rhs = self.emitter.emit(point),self.emitter.emit(result)
+        function = f"(fun {name} : ℝ => {body})"
+        simpler = f"(fun {name} : ℝ => {simple_body})"
+        return [f"  have h_limit_function : {function} = {simpler} := by funext {name}; norm_num <;> ring",
+                f"  have h_polynomial_continuous : Continuous {function} := by rw [h_limit_function]; fun_prop",
+                f"  have h_polynomial_value : {function} ({target}) = ({rhs}) := by dsimp; norm_num <;> ring",
+                f"  have h_polynomial_limit := h_polynomial_continuous.tendsto ({target})",
+                "  have h_polynomial_filter := congrArg (fun x : ℝ => nhds x) h_polynomial_value",
+                "  exact h_polynomial_filter ▸ h_polynomial_limit"]
+
+    def _uses_laplace(self):
+        def visit(ast):
+            return (ast.kind == "call" and ast.value == "Laplace") or any(
+                visit(c) for c in ast.children if isinstance(c,Ast))
+        return any(visit(self._normalize_formula_ast(f.ast)) for item in self.nodes for f in item.source.formulas)
+
+    def _laplace_declarations(self):
+        if not self._uses_laplace():
+            return []
+        return [
+            "open MeasureTheory Set",
+            "theorem publicar_laplace_monomial (p : ℝ) (hp : 0 < p) (n : ℕ) :",
+            "    (∫ t : ℝ in Set.Ioi 0, t ^ n * Real.exp (-(p * t))) = (n.factorial : ℝ) / p ^ (n + 1) := by",
+            "  have h := Real.integral_rpow_mul_exp_neg_mul_Ioi (a := (n : ℝ) + 1) (r := p) (by positivity) hp",
+            "  simp only [add_sub_cancel_right, Real.rpow_natCast, Real.Gamma_nat_eq_factorial] at h",
+            "  rw [show (n : ℝ) + 1 = ((n + 1 : ℕ) : ℝ) by simp, Real.rpow_natCast] at h",
+            "  simpa [one_div_pow, div_eq_mul_inv, mul_comm] using h",
+            "theorem publicar_laplace_monomial_integrable (p : ℝ) (hp : 0 < p) (n : ℕ) :",
+            "    IntegrableOn (fun t : ℝ => t ^ n * Real.exp (-(p * t))) (Set.Ioi 0) := by",
+            "  have h := integrableOn_rpow_mul_exp_neg_mul_rpow (p := (1 : ℝ)) (s := (n : ℝ)) (b := p) (by have hn : (0 : ℝ) ≤ (n : ℝ) := Nat.cast_nonneg n; linarith) (by norm_num) hp",
+            "  simpa only [Real.rpow_natCast, Real.rpow_one, pow_one, neg_mul] using h",
+            "",
+        ]
+
+    def _laplace_proof(self, node_name):
+        item = next((i for i in self.nodes if self._name(i.source.node_id) == node_name),None)
+        if item is None or len(item.claims) != 1:
+            return None
+        ast = self._normalize_formula_ast(item.claims[0].ast)
+        if not (ast.kind == "binary" and ast.value == "IMPLIES"):
+            return None
+        guard,goal = ast.children
+        if not (guard.kind == "binary" and guard.value in {"GT","LT"}
+                and goal.kind == "binary" and goal.value == "EQ"):
+            return None
+        lhs,rhs = goal.children
+        if lhs.kind != "call" or lhs.value != "Laplace" or len(lhs.children) != 3:
+            return None
+        expression,variable,parameter = lhs.children
+        positive = (guard.children[0] == parameter and guard.children[1] == Ast("number","0") and guard.value == "GT") or (
+            guard.children[1] == parameter and guard.children[0] == Ast("number","0") and guard.value == "LT")
+        if not positive or variable.kind != "identifier":
+            return None
+        try:
+            coefficients = polynomial.univariate(expression,variable)
+            if not coefficients or max(coefficients)>8:
+                return None
+            expected = None
+            for n,c in sorted(coefficients.items(),reverse=True):
+                term = Ast("binary","DIV",(Ast("number",str(c.numerator*math.factorial(n))),
+                    Ast("binary","MUL",(Ast("number",str(c.denominator)),
+                        Ast("power",None,(parameter,Ast("number",str(n+1))))))))
+                expected = term if expected is None else Ast("binary","PLUS",(expected,term))
+            rn,rd = polynomial.rational(rhs,parameter)
+            en,ed = polynomial.rational(expected,parameter)
+            if polynomial.add(polynomial.mul(rn,ed),polynomial.scale(polynomial.mul(en,rd),-1)):
+                return None
+            # Every denominator must be a nonzero constant times a power of p.
+            if len(rd)!=1 or any(atom!=parameter for monomial in rd for atom,_ in monomial):
+                return None
+        except (polynomial.NotPolynomial,ValueError,ZeroDivisionError):
+            return None
+        p = self.emitter.emit(parameter)
+        t = self._name(variable.value)
+        pieces = []
+        lines = ["  intro h_laplace_positive"]
+        for index,(n,c) in enumerate(sorted(coefficients.items(),reverse=True)):
+            coeff = polynomial.lean_fraction(c)
+            term = f"{coeff} * ({t} ^ {n} * Real.exp (-(({p}) * {t})))"
+            lines += [f"  have h_lap_int_{index} := (publicar_laplace_monomial_integrable ({p}) h_laplace_positive {n}).const_mul {coeff}",
+                f"  have h_lap_val_{index} : (∫ {t} : ℝ in Set.Ioi 0, {term}) = {coeff} * (({math.factorial(n)} : ℝ) / ({p}) ^ {n+1}) := by",
+                "    rw [MeasureTheory.integral_const_mul, publicar_laplace_monomial]",
+                "    · norm_num", "    · exact h_laplace_positive"]
+            pieces.append(term)
+        normal = " + ".join(pieces)
+        self.emitter.bound.add(variable.value)
+        try:original = self.emitter.emit(expression)
+        finally:self.emitter.bound.discard(variable.value)
+        lines += [f"  have h_lap_fun : (fun {t} : ℝ => ({original}) * Real.exp (-(({p}) * {t}))) = (fun {t} : ℝ => {normal}) := by",
+                  f"    funext {t}","    ring", "  rw [h_lap_fun]"]
+        # The normal sum is left-associated, as emitted above.
+        for end in range(len(pieces)-1,0,-1):
+            left = "h_lap_int_0"
+            for i in range(1,end):left=f"({left}.add h_lap_int_{i})"
+            lines.append(f"  rw [MeasureTheory.integral_add {left} h_lap_int_{end}]")
+        lines += ["  rw ["+", ".join(f"h_lap_val_{i}" for i in range(len(pieces)))+"]",
+                  "  field_simp [ne_of_gt h_laplace_positive]", "  <;> ring"]
+        return lines
+
     def _reflexive_definition_proof(self, target):
         sides = self._split_top_level(target, " ↔ ")
+        if sides is None:
+            sides = self._split_top_level(target, " = ")
         if sides is None:
             return None
         def expand(value):
             for name, ast in self.text_definitions.items():
-                value = value.replace(
-                    f"Derived_Text_{self._name(name)} ctx",
-                    f"({self.emitter.emit(ast)})",
-                )
+                value = value.replace(f"Derived_Text_{self._name(name)} ctx",
+                                      f"({self.emitter.emit(ast)})")
+            definitions = getattr(self, "value_definitions", {})
+            for _ in range(len(definitions)):
+                previous = value
+                for name, (_, ast) in definitions.items():
+                    value = value.replace(f"Derived_{self._name(name)} ctx",
+                                          f"({self.emitter.emit(ast)})")
+                if value == previous:
+                    break
             return self._strip_outer_parentheses(value)
         return ["  rfl"] if expand(sides[0]) == expand(sides[1]) else None
 
@@ -1705,14 +2326,29 @@ class LeanBackend:
         if "lambda" not in self.positive_domains:
             return []
         parts = self._claim_parts(body)
-        if parts != ["ctx.L = (ctx.n * ctx.lambda)", "ctx.n ∈ {x : ℝ | 0 < x}"]:
+        if len(parts) != 2 or parts[0] != "ctx.L = (ctx.n * ctx.lambda)":
             return []
+        if parts[1] == "ctx.n ∈ {x : ℝ | 0 < x}":
+            positivity = []
+            cycles = 'h_cycles'
+        else:
+            interval = re.fullmatch(r"ctx\.n ∈ Set\.(Ici|Ioi) (\d+)", parts[1])
+            if interval is None or (interval[1] == 'Ici' and int(interval[2]) == 0):
+                return []
+            relation = '≤' if interval[1] == 'Ici' else '<'
+            positivity = [
+                '  have h_cycles_positive : 0 < ctx.n := by',
+                f'    have h_lower : ({interval[2]} : ℝ) {relation} ctx.n := h_cycles',
+                '    linarith',
+            ]
+            cycles = 'h_cycles_positive'
         return [
             f"theorem positive_closure_length_from_{node_name} (ctx : FormalContext)",
             f"    (h_contour : Node_{node_name} ctx) : 0 < ctx.L := by",
             "  rcases h_contour with ⟨h_length, h_cycles⟩",
+            *positivity,
             "  rw [h_length]",
-            "  exact mul_pos h_cycles ctx.PositiveDomain_lambda",
+            f"  exact mul_pos {cycles} ctx.PositiveDomain_lambda",
         ]
 
     def _closed_wave_chain_proof(self, target, candidates):
@@ -1824,6 +2460,39 @@ class LeanBackend:
                 if len(clauses) > 1:
                     ref += f"_{index}"
                 candidates.append((self._strip_outer_parentheses(clause), ref))
+        def emit_partial(name, statement, proof):
+            # Keep each existing partial theorem independent of definitions
+            # added only to prove another conjunct of the same node.
+            binders, begin, depth = [], 0, 0
+            for index, char in enumerate(hypotheses):
+                if char == '(':
+                    if depth == 0:
+                        begin = index
+                    depth += 1
+                elif char == ')':
+                    depth -= 1
+                    if depth == 0:
+                        binders.append(hypotheses[begin:index + 1])
+            references = '\n'.join(proof)
+            selected, names = [], []
+            for binder in binders:
+                match = re.match(r'\((h_[A-Za-z0-9_]+)\s*:', binder)
+                if match is None:
+                    selected, names = [hypotheses], None
+                    break
+                name_pattern = r'(?<![A-Za-z0-9_])' + re.escape(match.group(1)) + r'(?:_[0-9]+)?(?![A-Za-z0-9_])'
+                if re.search(name_pattern, references):
+                    selected.append(binder)
+                    names.append(match.group(1))
+            context = ' '.join(selected) if depth == 0 else hypotheses
+            active_decompositions = decompositions if names is None or depth != 0 else [
+                line for line in decompositions
+                if any(re.search(r'(?<![A-Za-z0-9_])' + re.escape(hypothesis_name) + r'(?![A-Za-z0-9_])', line) for hypothesis_name in names)
+            ]
+            lines.append(f"theorem {name} (ctx : FormalContext) {context} : ({statement}) := by")
+            lines.extend(active_decompositions)
+            lines.extend(proof)
+
         proved = []
         if node_name == "P_VR_rho" and "R_rho" in self.transversal_maps:
             proved.append({"theorem": "transversal_map_preserves_distance",
@@ -1851,9 +2520,7 @@ class LeanBackend:
                      ["  intro z hz", f"  exact {coordinate}.2 z hz"]),
                 ):
                     name = f"derive_{node_name}_{suffix}"
-                    lines.append(f"theorem {name} (ctx : FormalContext) {hypotheses} : ({statement}) := by")
-                    lines.extend(decompositions)
-                    lines.extend(proof)
+                    emit_partial(name, statement, proof)
                     proved.append({"theorem": name, "statement": statement,
                                    "scope": "CORRESPONDING_POINTS_IN_DECLARED_DOMAINS"})
         if node_name == "P_RIM_S" and "Stable_Rim" in self.transported_predicates:
@@ -1886,11 +2553,11 @@ class LeanBackend:
                     clause = f"({left}) → ({right})"
                     suffix = "_forward"
             if proof is None:
+                proof = self._logical_dependency_proof(clause, candidates)
+            if proof is None:
                 continue
             name = f"derive_{node_name}_part_{index}{suffix}"
-            lines.append(f"theorem {name} (ctx : FormalContext) {hypotheses} : ({clause}) := by")
-            lines.extend(decompositions)
-            lines.extend(proof)
+            emit_partial(name, clause, proof)
             proved.append({"theorem": name, "statement": clause})
         return proved
 
@@ -2183,6 +2850,9 @@ class LeanBackend:
     ):
 
         normalized_target = self._strip_outer_parentheses(target)
+        # Exact equality with a declared conjunct is also a source link.
+        # Do not inspect inside implications or quantified conclusions.
+        target_parts = set(self._claim_parts(target))
 
         result = []
 
@@ -2202,7 +2872,7 @@ class LeanBackend:
 
             if any(
 
-                self._strip_outer_parentheses(clause) == normalized_target
+                self._strip_outer_parentheses(clause) in target_parts
 
                 for clause in clauses
 
@@ -2749,6 +3419,9 @@ class LeanBackend:
             )
 
         ast = cls._without_ellipsis_chain(ast)
+        if (ast.kind == "apply" and ast.children
+                and ast.children[0].kind == "identifier" and ast.children[0].value == "Laplace"):
+            return Ast("call", "Laplace", ast.children[1:])
 
         if (
 
@@ -3146,13 +3819,502 @@ class LeanBackend:
 
 
 
+    def _discover_correspondence_abbreviations(self):
+        """Read explicit, node-scoped notation; never infer an unstated equality."""
+        pattern = re.compile(
+            r"(?:escritura\s+abreviada|abbreviation)\s*\$(?P<short>[^$]+)\$"
+            r"\s*(?:en|in)\s*\$(?P<label>[^$]+)\$"
+            r"\s*(?:compara|compares)\s*\$(?P<left>[^$]+)\$"
+            r"\s*(?:con|with)\s*\$(?P<right>[^$]+)\$", re.IGNORECASE)
+        targets = {item.source.node_id for item in self.nodes}
+        domains = self._mapping_domains()
+        found = {}
+
+        def head(node):
+            if node.kind == "call":
+                return str(node.value)
+            if node.kind == "apply":
+                return self.emitter._symbolic_name(node.children[0])
+            return None
+
+        for item in self.nodes:
+            for match in pattern.finditer(item.source.prose):
+                target = FormalGraph._marker_id(match.group("label"))
+                if target not in targets:
+                    raise LeanBackendError("Abreviatura con nodo de destino inexistente: " + target)
+                short = self._normalize_formula_ast(parse_formula(match.group("short")))
+                left = self._normalize_formula_ast(parse_formula(match.group("left")))
+                right = self._normalize_formula_ast(parse_formula(match.group("right")))
+                if not (short.kind == "binary" and short.value == "EQ"
+                        and head(left) == self.emitter._symbolic_name(short.children[0])
+                        and head(right) == self.emitter._symbolic_name(short.children[1])):
+                    raise LeanBackendError("La abreviatura no conserva sus dos funciones: " + match.group(0))
+                expanded = Ast("binary", "EQ", (left, right))
+                binding = self._mapped_argument(expanded, domains)
+                if binding is None:
+                    raise LeanBackendError("Falta el dominio del mapa en la abreviatura: " + match.group(0))
+                variable, domain = binding
+                quantified = Ast("quantifier", "FORALL", (
+                    Ast("identifier", variable), Ast("identifier", domain), expanded))
+                SemanticAnalyzer(self.symbols, "abreviatura " + target).analyze(quantified, "Prop")
+                inverse_data = self._abbreviation_inverse(left, right, variable, domain, domains)
+                if inverse_data is not None:
+                    quantified = Ast("binary", "AND", (quantified, inverse_data["quantified"]))
+                specifications = found.setdefault(target, [])
+                for previous in specifications:
+                    if previous["short"] == short and previous["expanded"] != quantified:
+                        raise LeanBackendError("Abreviaturas incompatibles para " + target)
+                if not any(previous["short"] == short for previous in specifications):
+                    specifications.append({"short": short, "expanded": quantified,
+                        "domain": domain, "source": match.group(0),
+                        "left": left, "right": right, "variable": variable,
+                        "inverse": inverse_data})
+        return found
+
+    @staticmethod
+    def _replace_ast(ast, replacements):
+        if ast in replacements:
+            return replacements[ast]
+        return Ast(ast.kind, ast.value, tuple(
+            LeanBackend._replace_ast(child, replacements) if isinstance(child, Ast) else child
+            for child in ast.children))
+
+    def _abbreviation_inverse(self, left, right, variable, domain, domains):
+        binding = self._mapped_argument(right, domains)
+        if binding != (variable, domain):
+            return None
+        def application(node):
+            if node.kind == "call":
+                return str(node.value), node.children
+            if node.kind == "apply":
+                return self.emitter._symbolic_name(node.children[0]), node.children[1:]
+            return None, ()
+        _, arguments = application(right)
+        if len(arguments) != 1:
+            return None
+        image = arguments[0]
+        mapping, map_arguments = application(image)
+        if not mapping or map_arguments != (Ast("identifier", variable),):
+            return None
+        inverse = mapping + "_inv"
+        inverse_domain = domains.get(inverse)
+        signature = self.symbols.functions.get(inverse)
+        forward = self.symbols.functions.get(mapping)
+        if (inverse_domain is None or signature is None or forward is None
+                or signature.arguments != (forward.result,)
+                or signature.result != forward.arguments[0]):
+            return None
+        z = Ast("identifier", "z_corresponding")
+        preimage = Ast("call", inverse, (z,))
+        inverse_left = self._replace_ast(left, {Ast("identifier", variable): preimage})
+        inverse_right = self._replace_ast(right, {image: z})
+        relation = Ast("binary", "EQ", (inverse_left, inverse_right))
+        quantified = Ast("quantifier", "FORALL", (z, Ast("identifier", inverse_domain), relation))
+        SemanticAnalyzer(self.symbols, "coordenada inversa").analyze(quantified, "Prop")
+        return {"quantified": quantified, "domain": inverse_domain,
+                "variable": z.value, "left": inverse_left, "right": inverse_right}
+
+    def _coordinate_templates(self, specification):
+        """Align scalar and pointwise expressions of the same declared definition."""
+        symbol = self.emitter._symbolic_name(specification["short"].children[1])
+        definition = self.coordinate_definitions.get(symbol)
+        signature = self.symbols.functions.get(symbol)
+        if definition is None or signature is None:
+            return None
+        formulas = []
+        for item in self.nodes:
+            if item.source.node_id == definition["node"]:
+                for formula in item.source.formulas:
+                    node = self._normalize_formula_ast(formula.ast)
+                    if (node.kind == "binary" and node.value == "EQ"
+                            and self.emitter._symbolic_name(node.children[0]) == symbol):
+                        formulas.append(node.children[1])
+        def names(node):
+            return ({node.value} if node.kind == "identifier" else set()).union(*(
+                names(child) for child in node.children if isinstance(child, Ast)))
+        for pointwise in formulas:
+            parameters = [name for name in names(pointwise)
+                          if self.symbols.values.get(name) == signature.arguments[0]]
+            if len(parameters) != 1:
+                continue
+            parameter = parameters[0]
+            for scalar in formulas:
+                replacements = {}
+                def align(a, b):
+                    if a == b:
+                        return True
+                    if (a.kind == "identifier" and self.symbols.values.get(a.value) == signature.result
+                            and parameter in names(b)):
+                        if a in replacements and replacements[a] != b:
+                            return False
+                        replacements[a] = b
+                        return True
+                    return (a.kind == b.kind and a.value == b.value and len(a.children) == len(b.children)
+                            and all(align(x, y) for x, y in zip(a.children, b.children)))
+                if align(scalar, pointwise) and replacements:
+                    return {"symbol": symbol, "parameter": parameter, "expression": pointwise,
+                            "scalar_bindings": replacements}
+        return None
+
+    def _scope_correspondence_consumer(self, item, formula, ast):
+        if formula not in item.claims:
+            return ast
+        specifications = getattr(self, "correspondence_consumers", {}).get(item.source.node_id, ())
+        if len(specifications) != 1:
+            return ast
+        specification = specifications[0]
+        inverse = specification["inverse"]
+        template = self._coordinate_templates(specification)
+        if ast.kind == "quantifier" and inverse is not None:
+            variable = ast.children[0]
+            point = variable
+            domain = inverse["domain"]
+            left = self._replace_ast(inverse["left"], {Ast("identifier", inverse["variable"]): point})
+            right = self._replace_ast(inverse["right"], {Ast("identifier", inverse["variable"]): point})
+            inverse_mode = True
+        elif ast.kind != "quantifier":
+            variable = Ast("identifier", specification["variable"])
+            left, right = specification["left"], specification["right"]
+            domain = specification["domain"]
+            point = right.children[-1]
+            inverse_mode = False
+        else:
+            return ast
+        replacements = dict(zip(specification["short"].children, (left, right)))
+        if template is not None:
+            replacements.update({name: self._replace_ast(expression, {
+                Ast("identifier", template["parameter"]): point})
+                for name, expression in template["scalar_bindings"].items()})
+
+        def transform(node):
+            if node in replacements:
+                return replacements[node]
+            if node.kind == "text":
+                label = self._name(node.value)
+                scope = self.scoped_text_coordinates.get(item.source.node_id, {}).get(label)
+                definition = self.text_definitions.get(label)
+                coordinate = self.emitter._symbolic_name(specification["short"].children[0])
+                if (scope and scope["coordinate"] == coordinate and definition is not None
+                        and definition.kind == "binary" and definition.value == "EQ"
+                        and definition.children[0].kind == "identifier"):
+                    return self._replace_ast(definition, {definition.children[0]: left})
+            # Function heads denote functions, never their scalar values.
+            if node.kind == "apply":
+                return Ast(node.kind, node.value, (node.children[0], *(transform(c) for c in node.children[1:])))
+            return Ast(node.kind, node.value, tuple(transform(c) if isinstance(c, Ast) else c for c in node.children))
+        result = transform(ast)
+        if result == ast:
+            return ast
+        if not inverse_mode:
+            result = Ast("quantifier", "FORALL", (variable, Ast("identifier", domain), result))
+        self.consumer_bindings[item.source.node_id] = {"specification": specification,
+            "variable": variable.value, "domain": domain, "point": point,
+            "inverse": inverse_mode, "template": template}
+        return result
+
+    def _correspondence_support(self, node_name, candidates):
+        binding = getattr(self, "consumer_bindings", {}).get(node_name)
+        if binding is None:
+            return []
+        support = []
+        variable = binding["variable"]
+        domain = binding["domain"]
+        element_type = self._type(self.symbols.values[domain][4:-1])
+        guard = f"{variable} ∈ {self._resolve(domain)}"
+        template = binding["template"]
+        if template is not None:
+            point = binding["point"]
+            body = self._replace_ast(template["expression"], {Ast("identifier", template["parameter"]): point})
+            application = Ast("call", template["symbol"], (point,))
+            self.emitter.bound.add(variable)
+            try:
+                equation = f"({self.emitter.emit(application)}) = ({self.emitter.emit(body)})"
+            finally:
+                self.emitter.bound.discard(variable)
+            statement = f"∀ {variable} : {element_type}, {guard} → ({equation})"
+            support.append((statement, f"((by intro {variable} h_definition; rfl) : {statement})"))
+        for proposition, reference in candidates:
+            match = re.match(r"^ctx\.([A-Za-z0-9_]+) = \(\{([A-Za-z0-9_]+) \| (.+)\}\)$",
+                             self._strip_outer_parentheses(proposition))
+            if match is None or not self.symbols.values.get(match[1], "").startswith("Set["):
+                continue
+            type_name = self._type(self.symbols.values[match[1]][4:-1])
+            statement = f"∀ {match[2]} : {type_name}, {match[2]} ∈ ctx.{match[1]} → ({match[3]})"
+            support.append((statement, f"((by intro {match[2]} h_member; rw [{reference}] at h_member; exact h_member) : {statement})"))
+        if binding["inverse"] and self._has_riemann_bridge_definitions():
+            zeros = next((ref for p, ref in candidates if p.startswith("ctx.Z_Rim_nt = ")), None)
+            transverse = next((ref for p, ref in candidates if p.startswith("ctx.U_Rim_rho = ")), None)
+            if zeros and transverse:
+                support.append(("∀ z_bridge : ℂ, z_bridge ∈ ctx.Z_Rim_nt → z_bridge ∈ ctx.U_Rim_rho",
+                    f"(nontrivial_zero_in_transversal_universe ctx {zeros} {transverse})"))
+        return support
+
+    def _expand_correspondence_abbreviations(self, item, formula, ast):
+        if formula not in item.claims:
+            return ast
+        specifications = getattr(self, "correspondence_abbreviations", {}).get(item.source.node_id, ())
+
+        def visit(node):
+            # A formula with its own binder keeps its existing scope.
+            if node.kind == "quantifier":
+                return node
+            for specification in specifications:
+                if node == specification["short"]:
+                    return specification["expanded"]
+            return Ast(node.kind, node.value, tuple(
+                visit(child) if isinstance(child, Ast) else child for child in node.children))
+        return visit(ast) if specifications else ast
+
+    @classmethod
+    def _scoped_dependency_proof(cls, target, candidates):
+        """Introduce a universal variable and use dependencies on the same domain.
+
+        This does not identify unrelated scalar values. Every application is
+        explicit in the emitted Lean term and must be accepted by the kernel.
+        """
+        def clean(value):
+            return cls._strip_outer_parentheses(value)
+
+        def split(value, operator):
+            return cls._split_top_level(clean(value), operator)
+
+        def flatten(value, reference):
+            value = clean(value)
+            sides = None if value.startswith(("∀ ", "∃ ")) else split(value, " ∧ ")
+            if sides:
+                return flatten(sides[0], f"({reference}).1") + flatten(sides[1], f"({reference}).2")
+            return [(value, reference)]
+
+        facts = [fact for value, reference in candidates for fact in flatten(value, reference)]
+        def binder(value):
+            match = re.match(r"^∀ ([A-Za-z][A-Za-z0-9_]*) : ([^,]+), (.+)$", clean(value))
+            return match.groups() if match else None
+
+        def renamed_body(value, source_variable, target_variable):
+            # ctx.x is a fixed field, not the quantified variable x.
+            return re.sub(r"(?<![A-Za-z0-9_.])" + re.escape(source_variable)
+                          + r"(?![A-Za-z0-9_])", target_variable, value)
+
+        def prove(value, available, depth=0):
+            if depth > 8:
+                return None
+            ordinary = cls._logical_dependency_proof(value, available)
+            if ordinary is not None:
+                return ordinary[0].strip().removeprefix("exact ")
+            value = clean(value)
+            if not value.startswith(("∀ ", "∃ ")):
+                sides = split(value, " ∧ ")
+                if sides:
+                    left = prove(sides[0], available, depth + 1)
+                    right = prove(sides[1], available, depth + 1)
+                    return f"And.intro ({left}) ({right})" if left and right else None
+                return None
+            goal_binder = binder(value)
+            if goal_binder is None:
+                return None
+            variable, type_name, body = goal_binder
+            occupied = value + ' '.join(p + ' ' + r for p, r in available)
+            fresh = f"scope_value_{depth}"
+            while re.search(r"\b" + re.escape(fresh) + r"\b", occupied):
+                fresh += '_fresh'
+            body = renamed_body(body, variable, fresh)
+            # Outer hypotheses remain valid under a fresh universal binder.
+            # Only actual universal premises may be specialized at that point.
+            local_facts = list(available)
+            for proposition, reference in available:
+                source_binder = binder(proposition)
+                if source_binder is None or source_binder[1].strip() != type_name.strip():
+                    continue
+                source_variable, _, source_body = source_binder
+                renamed = renamed_body(source_body, source_variable, fresh)
+                local_facts.extend(flatten(renamed, f"({reference}) {fresh}"))
+            term = prove(body, local_facts, depth + 1)
+            return f"fun {fresh} => ({term})" if term is not None else None
+        term = prove(target, facts)
+        return ["  exact " + term] if term else None
+
+    def _literal_claim_body(self, item, fallback):
+        # Regenerate the existing scalar sublemmas from the current source,
+        # keeping their names and hypotheses when an abbreviation expands.
+        expressions = []
+        for formula in item.claims:
+            ast = self._normalize_formula_ast(formula.ast)
+            ast = self._normalize_representation_ast(ast)
+            ast = self._normalize_scoped_symbols(item, ast)
+            if SemanticAnalyzer(self.symbols, formula.location).analyze(ast) == "Prop":
+                expressions.append(self.emitter.emit(ast))
+        return " ∧ ".join(f"({value})" for value in expressions) if expressions else fallback
+
+    def _discover_scoped_value_bindings(self):
+        direct, records = {}, []
+        nodes = {item.source.node_id: item for item in self.nodes}
+        for item in self.nodes:
+            for match in FormalGraph.SCOPED_VALUE_NOTATION_RE.finditer(item.source.prose):
+                target = FormalGraph._marker_id(match.group("node"))
+                if target not in nodes or nodes[target].source.kind not in self.PROOF_KINDS:
+                    raise LeanBackendError("Nota de valor limite con enunciado inexistente: " + target)
+                source = self._normalize_formula_ast(parse_formula(match.group("symbol")))
+                value = self._normalize_formula_ast(parse_formula(match.group("value")))
+                source_name, value_name = self.emitter._symbolic_name(source), self.emitter._symbolic_name(value)
+                if (source_name not in self.symbols.values or value_name not in self.value_definitions
+                        or self.symbols.values[source_name] != self.value_definitions[value_name][0]):
+                    raise LeanBackendError("La representacion limite necesita una definicion explicita del mismo tipo")
+                own = direct.setdefault(target,{})
+                if source in own and own[source] != value:
+                    raise LeanBackendError("Representaciones limite incompatibles para " + target)
+                own[source] = value
+                records.append({"target":target,"symbol":source_name,"value":value_name,
+                    "definition":self.value_definition_sources[value_name],"source":match.group(0),
+                    "scope":"EXPLICIT_LIMIT_VALUE_AND_ITS_DEPENDENT_DEVELOPMENTS"})
+        propagated = {}
+        for item in self.nodes:
+            own = direct.get(item.source.node_id,{})
+            inherited = {}
+            for dependency in item.source.deps:
+                for symbol,value in propagated.get(dependency,{}).items():
+                    if symbol in inherited and inherited[symbol] != value and symbol not in own:
+                        raise LeanBackendError("Ambiguedad de representacion limite en " + item.source.node_id)
+                    inherited[symbol] = value
+            inherited.update(own)
+            if inherited:
+                propagated[item.source.node_id] = inherited
+        for record in records:
+            record["consumers"] = [name for name,bindings in propagated.items()
+                if any(self.emitter._symbolic_name(symbol) == record["symbol"] and
+                       self.emitter._symbolic_name(value) == record["value"]
+                       for symbol,value in bindings.items())]
+        return propagated,records
+
+    def _apply_scoped_value_bindings(self, item, ast):
+        if item.source.kind not in self.PROOF_KINDS:
+            return ast
+        bindings = getattr(self,"scoped_value_bindings",{}).get(item.source.node_id,{})
+        def visit(node, shadowed=frozenset()):
+            if node in bindings and node not in shadowed:
+                return bindings[node]
+            # Decorated and indexed names are independent symbols, not scalar uses of their base.
+            if node.kind in {"decorated", "subscript"}:
+                return node
+            if node.kind == "quantifier":
+                variable = node.children[0]
+                return Ast(node.kind,node.value,(variable,*(visit(c,shadowed|{variable}) for c in node.children[1:])))
+            if node.kind == "apply":
+                return Ast(node.kind,node.value,(node.children[0],*(visit(c,shadowed) for c in node.children[1:])))
+            return Ast(node.kind,node.value,tuple(visit(c,shadowed) if isinstance(c,Ast) else c for c in node.children))
+        return visit(ast) if bindings else ast
+
+    def _discover_standard_functions(self):
+        """Bind only an explicit Riemann definition, never a function by its name alone."""
+        functions, records = {}, []
+        for item in self.nodes:
+            prose = item.source.prose
+            if (item.source.kind != "definition"
+                    or not re.search(r"zeta\s+de\s+Riemann|Riemann\s+zeta", prose, re.I)
+                    or not re.search(r"merom[óo]rfic|meromorphic", prose, re.I)):
+                continue
+            for formula in item.source.formulas:
+                tree = self._normalize_formula_ast(formula.ast)
+                if tree.kind != "binary" or tree.value != "EQ":
+                    continue
+                left, right = tree.children
+                if left.kind == "call" and left.value == "zeta":
+                    arguments = left.children
+                elif left.kind == "apply" and left.children[0] == Ast("identifier","zeta"):
+                    arguments = left.children[1:]
+                else:
+                    continue
+                if len(arguments) != 1 or right.kind != "summation":
+                    continue
+                index, lower, upper, body = right.children
+                expected = Ast("binary","DIV",(Ast("number","1"),Ast("power",None,(index,arguments[0]))))
+                if (lower != Ast("number","1") or upper != Ast("constant","INFINITY")
+                        or body != expected):
+                    continue
+                functions["zeta"] = "riemannZeta"
+                records.append({"node":item.source.node_id,"location":formula.location,
+                    "symbol":"zeta","native":"riemannZeta","source":formula.source,
+                    "series_domain":"1 < Re(s)","pole":"simple, s=1, residue=1"})
+        return functions,records
+
+    def _standard_function_translation(self, item, formula):
+        if (getattr(self,"standard_functions",{}).get("zeta") != "riemannZeta"
+                or item.source.kind != "definition"
+                or item.source.node_id not in {r["node"] for r in self.standard_function_sources}):
+            return None
+        tree = self._normalize_formula_ast(formula.ast)
+        if tree.kind != "binary" or tree.value != "EQ":
+            return None
+        left,right = tree.children
+        if right.kind == "summation":
+            args = (left.children if left.kind == "call" and left.value == "zeta"
+                    else left.children[1:] if left.kind == "apply" and left.children[0] == Ast("identifier","zeta") else ())
+            if len(args) != 1:
+                return None
+            index,lower,upper,body = right.children
+            expected = Ast("binary","DIV",(Ast("number","1"),Ast("power",None,(index,args[0]))))
+            if lower != Ast("number","1") or upper != Ast("constant","INFINITY") or body != expected:
+                return None
+            # The MD explicitly restricts the initial series; analytic continuation is the native function.
+            if not re.search(r"\\Re\s*\(\s*s\s*\)\s*>\s*1", item.source.prose):
+                raise LeanBackendError("La serie inicial de Riemann necesita el dominio explícito Re(s)>1")
+            value = self.emitter.emit(args[0])
+            return "Prop", (f"(1 < Complex.re ({value})) → "
+                f"(riemannZeta ({value}) = ∑' k_series : ℕ, (1 : ℂ) / ((k_series + 1 : ℂ) ^ ({value})))")
+        if left == Ast("identifier","s") and right == Ast("number","1"):
+            position = item.source.prose.find(formula.source)
+            lead = item.source.prose[:position] if position >= 0 else formula.lead_text
+            if re.search(r"(?:polo\s+simple\s+en|simple\s+pole\s+at)\s*\$\$\s*$",lead,re.I):
+                return "Prop", ("Filter.Tendsto (fun z_pole : ℂ => (z_pole - (1 : ℂ)) * riemannZeta z_pole) "
+                    "(nhdsWithin (1 : ℂ) (Set.compl {(1 : ℂ)})) (nhds (1 : ℂ))")
+        return None
+
+    def _standard_function_declarations(self):
+        if getattr(self,"standard_functions",{}).get("zeta") != "riemannZeta":
+            return []
+        return [
+            "theorem publicar_riemann_series (s : ℂ) (hs : 1 < s.re) :",
+            "    riemannZeta s = ∑' k : ℕ, (1 : ℂ) / ((k + 1 : ℂ) ^ s) := by",
+            "  exact zeta_eq_tsum_one_div_nat_add_one_cpow hs",
+            "theorem publicar_riemann_pole :",
+            "    Filter.Tendsto (fun s : ℂ => (s - (1 : ℂ)) * riemannZeta s)",
+            "      (nhdsWithin (1 : ℂ) (Set.compl {(1 : ℂ)})) (nhds (1 : ℂ)) := by",
+            "  exact riemannZeta_residue_one",
+        ]
+
+    @staticmethod
+    def _source_chain_prefixes(formula):
+        """Preserve intermediate consequences of an explicitly introduced derivation chain.
+
+        They are source obligations, not axioms or automatically certified facts.
+        Ordinary nested hypotheses and the original formula remain unchanged.
+        """
+        if (not formula.is_display or formula.source.count(r"\Longrightarrow") < 2
+                or not re.search(r"en\s+particular|in\s+particular|por\s+la\s+construcci[oó]n|by\s+construction",
+                                 formula.lead_text,re.I)):
+            return []
+        sequence=[];tree=formula.ast
+        while tree.kind=="binary" and tree.value=="IMPLIES" and len(sequence)<8:
+            sequence.append(tree.children[0]);tree=tree.children[1]
+        sequence.append(tree)
+        if len(sequence)<3:
+            return []
+        return [replace(formula,ast=Ast("binary","IMPLIES",(sequence[0],consequence)))
+                for consequence in sequence[1:-1]]
+
     def _source_translation(self, item, formula):
+        standard = self._standard_function_translation(item, formula)
+        if standard is not None:
+            return standard
 
         source_ast = self._normalize_formula_ast(formula.ast)
 
         source_ast = self._normalize_representation_ast(source_ast)
 
         source_ast = self._normalize_scoped_symbols(item, source_ast)
+        source_ast = self._apply_scoped_value_bindings(item, source_ast)
+
+        source_ast = self._expand_correspondence_abbreviations(item, formula, source_ast)
+        source_ast = self._scope_correspondence_consumer(item, formula, source_ast)
 
         if source_ast.kind == "identifier":
 
@@ -3523,6 +4685,12 @@ class LeanBackend:
         emitted = []
 
         for clause in clauses:
+
+            # Quantification produces a proposition only from a proposition.
+            # A prose reference to f(x) remains a term, even when the paragraph
+            # says "for all" elsewhere. Never emit a value after implication.
+            if SemanticAnalyzer(self.symbols, formula.location).analyze(clause) != "Prop":
+                return None
 
             binding = self._mapped_argument(clause, domains)
 
@@ -3950,7 +5118,7 @@ class LeanBackend:
             "  rw [h_domain]",
             "  exact critical_strip_coordinate_bounds ctx z h_left h_right",
             "theorem nontrivial_zero_in_transversal_universe (ctx : FormalContext)",
-            "    (h_zeros : ctx.Z_Rim_nt = {z : ℂ | ((z ∈ (Set.univ : Set ℂ)) ∧ ctx.zeta z = 0) ∧ (0 < z.re ∧ z.re < 1)})",
+            f"    (h_zeros : ctx.Z_Rim_nt = {{z : ℂ | ((z ∈ (Set.univ : Set ℂ)) ∧ {self._resolve('zeta', 1)} z = 0) ∧ (0 < z.re ∧ z.re < 1)}})",
             "    (h_domain : ctx.U_Rim_rho = {z : ℂ | ctx.rho_R_fn_1 z ∈ Set.Icc (0 : ℝ) (1 / 2 : ℝ)})",
             "    (z : ℂ) (hz : z ∈ ctx.Z_Rim_nt) : z ∈ ctx.U_Rim_rho := by",
             "  rw [h_zeros] at hz",
@@ -3992,7 +5160,7 @@ class LeanBackend:
             "      constructor <;> norm_num",
             "    exact ⟨hz, by change ctx.rho_VED_fn_1 (ctx.f_inv_fn_1 z) = 0; rw [h_inverse z hz]; exact h_zero⟩",
             "theorem nontrivial_zero_stability_iff_critical_line (ctx : FormalContext)",
-            "    (h_zeros : ctx.Z_Rim_nt = {z : ℂ | ((z ∈ (Set.univ : Set ℂ)) ∧ ctx.zeta z = 0) ∧ (0 < z.re ∧ z.re < 1)})",
+            f"    (h_zeros : ctx.Z_Rim_nt = {{z : ℂ | ((z ∈ (Set.univ : Set ℂ)) ∧ {self._resolve('zeta', 1)} z = 0) ∧ (0 < z.re ∧ z.re < 1)}})",
             "    (h_domain : ctx.U_Rim_rho = {z : ℂ | ctx.rho_R_fn_1 z ∈ Set.Icc (0 : ℝ) (1 / 2 : ℝ)})",
             "    (h_inverse : ∀ z : ℂ, z ∈ ctx.U_Rim_rho → ctx.rho_VED_fn_1 (ctx.f_inv_fn_1 z) = ctx.rho_R_fn_1 z)",
             "    (z : ℂ) (hz : z ∈ ctx.Z_Rim_nt) : Derived_Stable_Rim ctx z ↔ z.re = (1 / 2 : ℝ) := by",
@@ -4026,14 +5194,21 @@ class LeanBackend:
         fields = {}
 
         for name, type_name in sorted(self.symbols.values.items()):
+            if name in getattr(self, "standard_functions", {}):
+                continue
 
             if name not in self.symbols.domains and name not in self.value_definitions:
 
                 fields[self._field_name(name, None)] = self._type(type_name)
 
         for name, signature in sorted(self.symbols.functions.items()):
+            if name in getattr(self, "standard_functions", {}):
+                continue
 
-            if name in {"Re", "Im", "abs", "norm", "dist"}:
+            if (name == "sqrt" and signature.result == "Real"
+                    and signature.arguments and all(t in {"Nat", "Int", "Real"} for t in signature.arguments)):
+                continue
+            if name in {"Re", "Im", "abs", "norm", "dist", "Laplace"}:
 
                 continue
 
@@ -4413,16 +5588,64 @@ class LeanBackend:
         ]
 
     def _discover_value_definitions(self):
+        """Only explicit scalar definitions in D nodes introduce values.
 
-        # Las igualdades de nodos P_/T_ son obligaciones demostrativas. No se
-
-        # convierten en abreviaturas globales: hacerlo ocultaria el teorema y
-
-        # mezclaria simbolos homonimos usados en secciones diferentes.
-
+        Ordinary equalities and P/T claims remain proof obligations. A final
+        clarification may introduce a definition used earlier in the source;
+        dependencies between definitions must be acyclic and type correct.
+        """
         self.value_definitions.clear()
+        self.value_definition_sources = {}
+        definitions = {}
+        for item in self.nodes:
+            if item.source.kind != "definition":
+                continue
+            for formula in item.source.formulas:
+                equalities = [token for token in LatexLexer.tokenize(formula.source, formula.location)
+                              if token[0] == "EQ"]
+                if len(equalities) != 1 or equalities[0][1] != ":=":
+                    continue
+                ast = self._normalize_formula_ast(formula.ast)
+                if ast.kind != "binary" or ast.value != "EQ":
+                    continue
+                left, right = ast.children
+                name = self.emitter._symbolic_name(left)
+                type_name = self.symbols.values.get(name)
+                if type_name not in {"Nat", "Int", "Real", "Complex"}:
+                    continue
+                if name in self.symbols.functions:
+                    raise LeanBackendError("Definicion escalar ambigua con una funcion: " + name)
+                SemanticAnalyzer(self.symbols, formula.location).analyze(right, type_name)
+                if name in definitions and definitions[name] != (type_name, right):
+                    raise LeanBackendError("Definiciones explicitas incompatibles para " + name)
+                definitions[name] = (type_name, right)
+                self.value_definition_sources[name] = {"node": item.source.node_id,
+                    "location": formula.location, "source": formula.source,
+                    "role": "EXPLICIT_SOURCE_DEFINITION", "type": type_name}
 
-
+        def dependencies(ast):
+            names = set()
+            name = self.emitter._symbolic_name(ast)
+            if name in definitions:
+                names.add(name)
+            for child in ast.children:
+                if isinstance(child, Ast):
+                    names.update(dependencies(child))
+            return names
+        visiting, visited = set(), set()
+        def visit(name):
+            if name in visiting:
+                raise LeanBackendError("Definicion circular: " + name)
+            if name in visited:
+                return
+            visiting.add(name)
+            for dependency in sorted(dependencies(definitions[name][1])):
+                visit(dependency)
+            visiting.remove(name)
+            visited.add(name)
+            self.value_definitions[name] = definitions[name]
+        for name in definitions:
+            visit(name)
 
     @staticmethod
 
@@ -4467,6 +5690,10 @@ class LeanBackend:
         lines = []
 
         for name, (type_name, expression) in self.value_definitions.items():
+            provenance = getattr(self, "value_definition_sources", {}).get(name)
+            if provenance is not None:
+                lines.append("-- DEMUESTRA_VALUE_DEFINITION: " + json.dumps({
+                    "symbol": name, **provenance}, ensure_ascii=False))
 
             lines.append(
 
@@ -4563,6 +5790,14 @@ class LeanBackend:
 
 
     def _resolve(self, name, arity=None):
+        if name == "Pow_Real" and arity == 2:
+            return "Real.rpow"
+        elementary = getattr(self, "native_real_functions", {}).get(name)
+        if elementary is not None and arity in (None, 1):
+            return elementary
+        native = getattr(self, "standard_functions", {}).get(name)
+        if native is not None and arity in (None, 1):
+            return native
 
         if name == "i":
 
@@ -4583,7 +5818,7 @@ class LeanBackend:
 
         if name in self.value_definitions:
 
-            return f"Derived_{self._name(name)} ctx"
+            return f"(Derived_{self._name(name)} ctx)"
 
         return "ctx." + self._field_name(name, arity)
 
@@ -4612,17 +5847,25 @@ class LeanBackend:
     def _type(self, value):
 
         if value.startswith("Set["):
-
             return f"Set ({self._type(value[4:-1])})"
-
-        if value.startswith("Tuple["):
-
-            return " × ".join(self._type(part) for part in value[6:-1].split(","))
-
-        if value.startswith("Function["):
-
-            return " → ".join(self._type(part) for part in value[9:-1].split(","))
-
+        if value.startswith('List['):
+            return f'List ({self._type(value[5:-1])})' 
+        if value.startswith(("Tuple[", "Function[", "Conditioned[")):
+            body = value[value.index('[') + 1:-1]
+            parts, begin, depth = [], 0, 0
+            for index, char in enumerate(body):
+                if char == '[':
+                    depth += 1
+                elif char == ']':
+                    depth -= 1
+                elif char == ',' and depth == 0:
+                    parts.append(body[begin:index].strip())
+                    begin = index + 1
+            parts.append(body[begin:].strip())
+            if value.startswith("Conditioned["):
+                return "ConditionedValue " + " ".join(f"({self._type(part)})" for part in parts)
+            operator = " × " if value.startswith("Tuple[") else " → "
+            return operator.join(f"({self._type(part)})" if part.startswith(('Tuple[', 'Function[')) else self._type(part) for part in parts)
         return self.TYPES.get(value, self._name(value))
 
 

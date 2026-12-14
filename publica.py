@@ -40,6 +40,7 @@ from PackPublica.WebPublisher import WebPublisher
 from PackPublica.formal_ast import parse_formula
 from PackPublica.autoria import resolve_authors
 from PackPublica.adec_contract import validate_nodes, validate_artifact
+from PackPublica.logging import publication_plan, detail_print as print, document_status, document_work, note_pending, get_logger
 
 # ============================================================
 # CONFIGURACION DEL PROYECTO
@@ -118,7 +119,7 @@ def _index_proyectos_web():
 
 def sincronizar_indices_web(project_names):
     from PckDemuestra.publicacion_web import sincronizar_indices
-    directorios = [PROJECT_ROOT / 'Proyectos']
+    directorios = [PROJECT_ROOT, PROJECT_ROOT / 'Proyectos']
     directorios.extend(_proyecto_dir(_nombre_proyecto_web(name)) for name in project_names)
     return sincronizar_indices(PROJECT_ROOT, directorios)
 
@@ -240,11 +241,18 @@ def _adec_compatibilizar(
     proyecto = _proyecto_dir(project_name)
     fuente = proyecto / f"{project_name}.extracted.json"
     base = {}
-    if fuente.is_file():
+    if artifact_stage != "previous_evaluation_record" and fuente.is_file():
         try:
-            base = json.loads(fuente.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            base = {}
+            _exigir_derivado_publicar(proyecto, fuente)
+        except ValueError:
+            # Preparar un respaldo puede ocurrir antes de regenerar. No se
+            # importan nodos de un JSON no vigente como metadatos actuales.
+            datos["source_metadata_status"] = "PENDIENTE_REGENERACION_PUBLICAR"
+        else:
+            try:
+                base = json.loads(fuente.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                base = {}
 
     if not isinstance(datos.get("nodes"), list):
         datos["nodes"] = json.loads(json.dumps(base.get("nodes", [])))
@@ -292,6 +300,14 @@ def _adec_compatibilizar(
     datos["validation_mode"] = "article_analysis"
     datos["artifact_stage"] = artifact_stage
     datos["source"] = base.get("source") or datos.get("source") or f"{project_name}.md"
+    # El principio se lee del MD: metadato editorial, nunca premisa de prueba.
+    if artifact_stage not in {'lean_partial_kernel_certificate', 'demuestra_formal_certificate'}:
+        from PackPublica.scientific_review import review_metadata
+        source_md = proyecto / f'{project_name}.md'
+        notice = (review_metadata(source_md.read_text(encoding='utf-8-sig'), source_md.name)
+                  if source_md.is_file() else None)
+        if notice:
+            datos['scientific_review_notice'] = notice
     _autoria_adec(datos, proyecto, base)
     _normalizar_relaciones_adec(datos, base)
     node_count = validate_artifact(datos)
@@ -307,6 +323,9 @@ def _adec_compatibilizar(
         ),
     }
     datos.pop("adec_query_parameter", None)
+    from PackPublica.licencia_autor import metadatos
+    datos.pop("license", None)
+    datos["license"] = metadatos()
     return datos
 
 
@@ -322,36 +341,14 @@ def normalizar_informes_adec_proyecto(project_name):
     """Normaliza los JSON publicos existentes sin recalcular evaluaciones."""
     proyecto = _proyecto_dir(project_name)
     evaluaciones = proyecto / "evaluaciones"
-    nombres_base = (f"{project_name}.json", f"{project_name}.extracted.json")
+    # El JSON formal se genera exclusivamente en PUBLICAR. Se valida sin
+    # reescribirlo ni cargar como entrada la antigua copia publica.
     normalizados = []
-    for nombre in nombres_base:
-        path = proyecto / nombre
-        if not path.is_file():
-            continue
-        datos = json.loads(path.read_text(encoding="utf-8"))
-        datos.setdefault("schema", "ADEC_nodes_input_v1")
-        datos.setdefault("title", project_name)
-        datos.setdefault("version", "1.0")
-        _autoria_adec(datos, proyecto)
-        _normalizar_relaciones_adec(datos)
-        node_count = validate_artifact(datos)
-        datos["adec_compatible"] = True
-        datos["adec_node_count"] = node_count
-        datos["adec_access"] = {
-            "engine": "ADEC v0.8.6",
-            "mode": "remote_url_or_file_upload",
-            "automatic_url_json": False,
-            "reason": (
-                "La web copia la URL publica y descarga el JSON para cargarlo "
-                "desde el selector de archivos de ADEC."
-            ),
-        }
-        datos.pop("adec_query_parameter", None)
-        path.write_text(
-            json.dumps(datos, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        normalizados.append(nombre)
+    fuente_actual = proyecto / f"{project_name}.extracted.json"
+    if fuente_actual.is_file():
+        _exigir_derivado_publicar(proyecto, fuente_actual)
+        validate_artifact(json.loads(fuente_actual.read_text(encoding="utf-8")))
+        normalizados.append(fuente_actual.name)
 
     especificaciones = (
         (
@@ -444,20 +441,11 @@ def normalizar_informes_adec_proyecto(project_name):
 
 def _rutas_estado_evaluacion(proyecto, project_name):
     """Devuelve solo artefactos reproducibles que forman una evaluacion."""
-    nombres = {
-        f"{project_name}.json",
-        f"{project_name}.extracted.json",
-        f"{project_name}.lean",
-        f"{project_name}.pl",
-    }
-    prefijos = (
-        f"LEAN_{project_name}",
-        f"PROLOG_{project_name}",
-        f"PROLOG_MD_DIRECTO_{project_name}",
-        f"AUDITORIA_{project_name}",
-        f"CERTIFICADO_{project_name}",
-        f"CERTIFICADO_PARCIAL_LEAN_{project_name}",
-    )
+    nombres = set()
+    prefijos = tuple(f"{tipo}_{project_name}" for tipo in (
+        "LEAN", "PROLOG", "PROLOG_DESDE_LEAN", "PROLOG_MD_DIRECTO", "PROLOG_JSON",
+        "AUDITORIA", "CERTIFICADO", "CERTIFICADO_PARCIAL_LEAN", "NUMERICO",
+        "NUMERICO_DATOS", "TEMPORAL", "SEMAFORO", "TRADUCCION"))
     rutas = []
     for path in proyecto.iterdir():
         if path.is_file() and (
@@ -489,9 +477,7 @@ def _metricas_evaluacion(base, project_name):
     prolog = _leer_json_opcional(base / f"PROLOG_{project_name}.json")
     directo = _leer_json_opcional(base / f"PROLOG_MD_DIRECTO_{project_name}.json")
     auditoria = _leer_json_opcional(base / f"AUDITORIA_{project_name}.json")
-    parcial = _leer_json_opcional(
-        base / f"CERTIFICADO_PARCIAL_LEAN_{project_name}.json"
-    )
+    parcial = lean.get("partial_kernel_certificate") or {}
     clasificaciones = auditoria.get("classifications") or []
     return {
         "certificate_eligible": auditoria.get("certificate_eligible") is True,
@@ -532,6 +518,27 @@ def guardar_evaluacion_anterior(project_name):
     """Rota la evaluacion actual al unico registro anterior permitido."""
     proyecto = _proyecto_dir(project_name)
     if not (proyecto / f"AUDITORIA_{project_name}.json").is_file():
+        # An interrupted run must not replace the last complete comparison,
+        # nor leave reports available as inputs for the next evaluation.
+        rutas_incompletas = _rutas_estado_evaluacion(proyecto, project_name)
+        if rutas_incompletas:
+            from uuid import uuid4
+            archivo_incompleto = (PROJECT_ROOT / 'documentacion' / proyecto.name
+                                  / 'ejecuciones_incompletas' / uuid4().hex)
+            for relativa in rutas_incompletas:
+                actual = proyecto / relativa
+                if actual.is_symlink() or not actual.resolve().is_relative_to(proyecto.resolve()):
+                    raise RuntimeError('Resultado fuera del proyecto; no se retira.')
+                destino = archivo_incompleto / relativa
+                destino.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(actual, destino)
+                if _sha256_archivo(actual) != _sha256_archivo(destino):
+                    raise RuntimeError('El resultado incompleto no se pudo conservar.')
+            for relativa in rutas_incompletas:
+                actual = proyecto / relativa
+                if _sha256_archivo(actual) != _sha256_archivo(archivo_incompleto / relativa):
+                    raise RuntimeError('El resultado cambio durante su archivo; no se retira.')
+                actual.unlink()
         return False
     anterior = proyecto / "anterior"
     from uuid import uuid4
@@ -593,6 +600,13 @@ def guardar_evaluacion_anterior(project_name):
             shutil.rmtree(descartado)
         except OSError as error:
             print(f"  [AVISO] Respaldo anterior conservado en {descartado}: {error}")
+    for relativa in rutas:
+        actual = proyecto / relativa
+        conservado = anterior / relativa
+        if actual.is_file() and conservado.is_file():
+            if _sha256_archivo(actual) != _sha256_archivo(conservado):
+                raise RuntimeError("Un resultado cambio durante su archivo; no se retira de la evaluacion actual.")
+            actual.unlink()
     return True
 
 
@@ -708,63 +722,9 @@ def actualizar_semaforo_evaluacion(project_name):
 
 
 def restaurar_evaluacion_anterior(project_name, confirmar=False):
-    """Intercambia actual y anterior solo cuando el semaforo confirma regresion."""
-    if not confirmar:
-        raise RuntimeError("La restauracion exige confirmacion explicita.")
-    proyecto = _proyecto_dir(project_name)
-    anterior = proyecto / "anterior"
-    semaforo = _leer_json_opcional(proyecto / f"SEMAFORO_{project_name}.json")
-    if semaforo.get("color") != "red" or not anterior.is_dir():
-        raise RuntimeError(
-            "La marcha atras solo esta habilitada cuando el semaforo es rojo."
-        )
-    intercambio = proyecto / ".evaluacion_intercambio"
-    if intercambio.exists():
-        shutil.rmtree(intercambio)
-    intercambio.mkdir(parents=True)
-    rutas_actuales = _rutas_estado_evaluacion(proyecto, project_name)
-    for relativa in rutas_actuales:
-        destino = intercambio / relativa
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(proyecto / relativa, destino)
-    rutas_anteriores = _rutas_estado_evaluacion(anterior, project_name)
-    for relativa in rutas_actuales:
-        (proyecto / relativa).unlink(missing_ok=True)
-    for relativa in rutas_anteriores:
-        destino = proyecto / relativa
-        destino.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(anterior / relativa, destino)
-    shutil.rmtree(anterior)
-    intercambio.replace(anterior)
-    registro = {
-        "project": project_name,
-        "captured_on": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "slot": "anterior",
-        "metrics": _metricas_evaluacion(anterior, project_name),
-        "origin": "evaluation_replaced_by_rollback",
-    }
-    _adec_compatibilizar(
-        project_name,
-        registro,
-        "previous_evaluation_record",
-        f"REGISTRO_ANTERIOR_{project_name}",
-        "Registro de la evaluacion anterior",
-        "Evaluacion sustituida mediante una marcha atras explicita.",
-    )
-    (anterior / f"REGISTRO_EVALUACION_{project_name}.json").write_text(
-        json.dumps(registro, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    resultado = actualizar_semaforo_evaluacion(project_name)
-    resultado["rollback_performed"] = True
-    resultado["rollback_performed_on"] = datetime.now(timezone.utc).isoformat(
-        timespec="seconds"
-    )
-    (proyecto / f"SEMAFORO_{project_name}.json").write_text(
-        json.dumps(resultado, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    return resultado
+    raise RuntimeError(
+        "Los resultados anteriores sirven solo para comparar mejoras y peoras. "
+        "La evaluacion actual debe generarse de nuevo desde el MD mediante PUBLICAR.")
 
 
 def _nombres_proyectos(base):
@@ -792,12 +752,6 @@ def _proyectos_pendientes_web():
             print(
                 f"  {project_name}: seleccion forzada; se reevaluara aunque "
                 "tenga certificado vigente."
-            )
-            continue
-        if _proyecto_completado_con_hash_vigente(project_name):
-            print(
-                f"  {project_name}: evaluacion terminada con hash de fuente "
-                "coincidente; se omite en esta ejecucion."
             )
             continue
         pendientes.append(project_name)
@@ -838,10 +792,12 @@ def _proyecto_completado_con_hash_vigente(project_name):
     semaforo = _leer_json_opcional(proyecto / f"SEMAFORO_{project_name}.json")
     marcado = semaforo.get("evaluation_processing")
     if isinstance(marcado, dict):
+        from PckDemuestra.evaluacion_vigente import firma_herramientas
         informes = marcado.get("reports_sha256")
         return (
             marcado.get("completed") is True
             and marcado.get("source_sha256") == _sha256_archivo(markdown)
+            and marcado.get("tools_sha256") == firma_herramientas(PROJECT_ROOT)
             and isinstance(informes, dict)
             and set(informes) == set(_nombres_informes_evaluacion(project_name))
             and all((proyecto / nombre).is_file()
@@ -884,9 +840,11 @@ def _marcar_evaluacion_terminada(project_name, hash_fuente, cerrado):
     semaforo = _leer_json_opcional(archivo)
     if not semaforo:
         return False
+    from PckDemuestra.evaluacion_vigente import firma_herramientas
     semaforo["evaluation_processing"] = {
         "completed": True,
         "source_sha256": hash_fuente,
+        "tools_sha256": firma_herramientas(PROJECT_ROOT),
         "formally_certified": bool(cerrado),
         "reports_sha256": {nombre: _sha256_archivo(proyecto / nombre)
                            for nombre in informes},
@@ -898,22 +856,47 @@ def _marcar_evaluacion_terminada(project_name, hash_fuente, cerrado):
     return True
 
 
+def _salidas_documento_raiz(nombre):
+    base = Path(nombre).stem
+    return [PROJECT_ROOT / folder / (base + extension) for folder, extension in (
+        ("htmls", ".html"), ("pdfs", ".pdf"), ("docxs", ".docx"), ("odts", ".odt"))]
+
+
 def _documento_raiz_vigente(nombre, hash_fuente):
     estado = _leer_json_opcional(PROJECT_ROOT / "hashes_documentos_raiz.json")
     registro = estado.get(nombre, {})
-    return (isinstance(registro, dict)
-            and registro.get("completed") is True
-            and registro.get("source_sha256") == hash_fuente
-            and (PROJECT_ROOT / "pdfs" / f"{Path(nombre).stem}.pdf").is_file())
+    if not (isinstance(registro, dict) and registro.get("completed") is True
+            and registro.get("source_sha256") == hash_fuente):
+        return False
+    outputs = registro.get("outputs_sha256")
+    required = _salidas_documento_raiz(nombre)
+    return (isinstance(outputs, dict)
+            and set(outputs) == {path.relative_to(PROJECT_ROOT).as_posix() for path in required}
+            and all(path.is_file() and path.stat().st_size > 0
+                    and _sha256_archivo(path) == outputs[path.relative_to(PROJECT_ROOT).as_posix()]
+                    for path in required))
 
 
 def _marcar_documento_raiz(nombre, hash_fuente):
+    if _sha256_archivo(PROJECT_ROOT / nombre) != hash_fuente:
+        raise RuntimeError(f"La fuente cambió; no se marca como terminada: {nombre}")
+    required = _salidas_documento_raiz(nombre)
+    if any(not path.is_file() or path.stat().st_size == 0 for path in required):
+        raise RuntimeError(f"Faltan formatos; no se marca como terminado: {nombre}")
     archivo = PROJECT_ROOT / "hashes_documentos_raiz.json"
     estado = _leer_json_opcional(archivo)
-    estado[nombre] = {"completed": True, "source_sha256": hash_fuente}
+    record = {
+        "completed": True, "source_sha256": hash_fuente,
+        "outputs_sha256": {path.relative_to(PROJECT_ROOT).as_posix(): _sha256_archivo(path)
+                           for path in required},
+    }
+    if estado.get(nombre) == record:
+        return
+    estado[nombre] = record
     temporal = archivo.with_suffix(".tmp")
     temporal.write_text(json.dumps(estado, indent=2) + "\n", encoding="utf-8")
     os.replace(temporal, archivo)
+
 
 
 def _leer_proyecto_origen(proyecto, preguntar=False):
@@ -1042,14 +1025,18 @@ def preparar_markdowns_demostraciones_web(project_names):
 def _restaurar_markdown_preparado(public_name):
     preparado = PROJECT_ROOT / f"{public_name}.md"
     source = MARKDOWNS_DEMOSTRACIONES_WEB_PREPARADOS.get(public_name)
-    if source is None:
+    if source is None or not preparado.exists():
         return
-    if not preparado.exists():
+    if source.resolve() == preparado.resolve():
+        MARKDOWNS_DEMOSTRACIONES_WEB_PREPARADOS.pop(public_name, None)
         return
-    source.parent.mkdir(parents=True, exist_ok=True)
-    if source.exists() and source.resolve() != preparado.resolve():
-        source.unlink()
-    shutil.move(str(preparado), str(source))
+    # La preparacion copia el MD: el original nunca se sustituye ni se mueve.
+    # Si el autor lo cambia mientras se generan derivados, conservar ambos.
+    if not source.is_file() or source.read_bytes() != preparado.read_bytes():
+        raise RuntimeError(
+            "La fuente original no coincide con la copia preparada. "
+            "Se conservan ambas; regenerar desde el MD actual antes de evaluar.")
+    preparado.unlink()
     MARKDOWNS_DEMOSTRACIONES_WEB_PREPARADOS.pop(public_name, None)
 
 
@@ -1068,8 +1055,6 @@ def _mover_pdf_generado_al_proyecto(project_name, proyecto):
 def _mover_derivados_generados_al_proyecto(project_name, proyecto, incluir_formales=True):
     destinos = {}
     for carpeta, extension in (("json", ".json"), ("lean", ".lean"), ("prolog", ".pl")):
-        if extension != ".json" and not incluir_formales:
-            continue
         origen = PROJECT_ROOT / carpeta / f"{project_name}{extension}"
         nombre_destino = (
             f"{project_name}.extracted.json"
@@ -1077,83 +1062,78 @@ def _mover_derivados_generados_al_proyecto(project_name, proyecto, incluir_forma
         )
         destino = proyecto / nombre_destino
         if not origen.is_file():
+            if not incluir_formales:
+                continue
             raise FileNotFoundError(
                 f"PUBLICAR no genero el archivo esperado: {origen}"
             )
+        from PackPublica.procedencia_formal import recibo_derivado, exigir_derivado
+        try:
+            exigir_derivado(PROJECT_ROOT / f"{project_name}.md", origen)
+        except ValueError:
+            if not incluir_formales:
+                continue
+            raise
+        recibo_origen = recibo_derivado(origen)
+        recibo_destino = recibo_derivado(destino)
+        if not recibo_origen.is_file():
+            raise ValueError(f"Falta procedencia de PUBLICAR para {origen.name}; regenerar desde el MD.")
         if destino.exists():
             destino.unlink()
         shutil.move(str(origen), str(destino))
+        recibo_destino.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(recibo_origen), str(recibo_destino))
         destinos[extension] = destino
         print(f"  {enlace_archivo(destino)} devuelto al proyecto desde {carpeta}/")
     return destinos
 
 
-def _preparar_evaluacion_lean_existente(project_name, proyecto):
-    """Expone en la raiz las evidencias conservadas en evaluaciones/ y logs/."""
-    candidatos = [
-        proyecto / "evaluaciones" / f"LEAN_{project_name}.md",
-        proyecto / "evaluaciones" / f"LEAN_{project_name}.json",
-        proyecto / "logs" / f"LEAN_{project_name}.log",
-        proyecto / "evaluaciones" / f"PROLOG_{project_name}.md",
-        proyecto / "evaluaciones" / f"PROLOG_{project_name}.json",
-        proyecto / "logs" / f"PROLOG_{project_name}.log",
-        proyecto / "evaluaciones" / f"AUDITORIA_{project_name}.md",
-        proyecto / "evaluaciones" / f"AUDITORIA_{project_name}.json",
-        proyecto / "logs" / f"AUDITORIA_{project_name}.log",
-        proyecto / "evaluaciones" / f"NUMERICO_{project_name}.md",
-        proyecto / "evaluaciones" / f"NUMERICO_{project_name}.json",
-        proyecto / "evaluaciones" / f"NUMERICO_{project_name}.log",
-        proyecto / "evaluaciones" / f"NUMERICO_DATOS_{project_name}.json",
-        proyecto / "evaluaciones" / f"TEMPORAL_{project_name}.md",
-        proyecto / "evaluaciones" / f"TEMPORAL_{project_name}.json",
-        proyecto / "evaluaciones" / f"TEMPORAL_{project_name}.log",
-    ]
-    for origen in candidatos:
-        if origen.is_file():
-            shutil.copy2(origen, proyecto / origen.name)
-
-
 def _generar_derivados_publicables(md_obj, fuente, project_name):
-    from PackPublica.lean import LeanCompilationError
+    with document_work(fuente):
+        from PackPublica.lean import LeanCompilationError
 
-    hash_antes = _sha256_archivo(fuente)
-    diagnostico = None
-    try:
-        derivados = md_obj.generar_derivados(page_size=PAGE_SIZE)
-    except LeanCompilationError as error:
+        hash_antes = _sha256_archivo(fuente)
+        diagnostico = None
+        try:
+            derivados = md_obj.generar_derivados(page_size=PAGE_SIZE)
+        except LeanCompilationError as error:
+            note_pending('Lean pendiente')
+            get_logger().info('Traza del traductor Lean para %s', fuente, exc_info=True)
+            get_logger().error('Lean pendiente en %s: %s', fuente.name, error)
+            if _sha256_archivo(fuente) != hash_antes:
+                raise RuntimeError("La fuente cambio durante la traduccion; se cancela la publicacion.") from error
+            # PUBLICAR ya intento todos los traductores independientes.
+            # Conserva solo las salidas de esa ejecucion, nunca archivos previos.
+            derivados = getattr(error, "publicar_derivados", {})
+            if not derivados:
+                raise
+            diagnostico = {
+                "project": project_name,
+                "source_sha256": hash_antes,
+                "status": "ERROR_HERRAMIENTA_TRADUCCION_LEAN",
+                "category": "tool_error",
+                "document_verdict": "NO_EMITIDO",
+                "formal_certification": "PENDIENTE",
+                "publication_blocked_by_translation": False,
+                "detail": str(error),
+                "message": (
+                    "Evaluacion Lean pendiente por limitacion del traductor. "
+                    "Esta via no emite un juicio sobre la validez del documento "
+                    "ni altera los resultados de los otros evaluadores. "
+                    "La vigencia de cada certificado se comprueba con sus propias evidencias."
+                ),
+            }
         if _sha256_archivo(fuente) != hash_antes:
-            raise RuntimeError("La fuente cambio durante la traduccion; se cancela la publicacion.") from error
-        # Reintenta solo los formatos editoriales; no reutiliza Lean como prueba.
-        derivados = md_obj.generar_derivados(
-            page_size=PAGE_SIZE, generar_lean=False, generar_prolog=False,
-        )
-        diagnostico = {
-            "project": project_name,
-            "source_sha256": hash_antes,
-            "status": "ERROR_HERRAMIENTA_TRADUCCION_LEAN",
-            "category": "tool_error",
-            "document_verdict": "NO_EMITIDO",
-            "formal_certification": "PENDIENTE",
-            "publication_blocked_by_translation": False,
-            "detail": str(error),
-            "message": (
-                "Evaluacion Lean pendiente por limitacion del traductor. "
-                "Esta via no emite un juicio sobre la validez del documento "
-                "ni altera los resultados de los otros evaluadores. "
-                "La vigencia de cada certificado se comprueba con sus propias evidencias."
-            ),
-        }
-    if _sha256_archivo(fuente) != hash_antes:
-        raise RuntimeError("La fuente cambio durante la generacion; se cancela la publicacion.")
-    reporte = _proyecto_dir(project_name) / f"TRADUCCION_{project_name}.json"
-    if diagnostico is not None or reporte.exists():
-        estado = diagnostico or {
-            "project": project_name, "source_sha256": hash_antes,
-            "status": "TRADUCCION_GENERADA", "formal_certification": "PENDIENTE",
-            "document_verdict": "NO_EMITIDO",
-        }
-        reporte.write_text(json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return derivados, diagnostico
+            raise RuntimeError("La fuente cambio durante la generacion; se cancela la publicacion.")
+        reporte = _proyecto_dir(project_name) / f"TRADUCCION_{project_name}.json"
+        if diagnostico is not None or reporte.exists():
+            estado = diagnostico or {
+                "project": project_name, "source_sha256": hash_antes,
+                "status": "TRADUCCION_GENERADA", "formal_certification": "PENDIENTE",
+                "document_verdict": "NO_EMITIDO",
+            }
+            reporte.write_text(json.dumps(estado, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        return derivados, diagnostico
 
 
 def preparar_demostraciones_web(project_names, sin_evaluacion=()):
@@ -1185,8 +1165,6 @@ def preparar_demostraciones_web(project_names, sin_evaluacion=()):
         if _mover_pdf_generado_al_proyecto(project_name, proyecto) is None:
             print(f"[AVISO] Falta {project_name}.pdf; no se publicara ese artefacto.")
 
-        if project_name not in sin_evaluacion:
-            _preparar_evaluacion_lean_existente(project_name, proyecto)
 
 
 def _nodos_verificados_por_lean(aseveraciones, compilacion_correcta):
@@ -1418,6 +1396,34 @@ def _trazas_markdown(trazas, prefix):
     return "\n".join(lineas)
 
 
+def _capturar_salida_lean(proceso, project_name):
+    """Conservar la salida completa, registrando líneas y solo errores en consola."""
+    assert proceso.stdout is not None
+    if hasattr(proceso.stdout, 'reconfigure'):
+        proceso.stdout.reconfigure(newline="")
+    chunks = []
+    try:
+        for line in proceso.stdout:
+            chunks.append(line)
+            message = _limpiar_barras_actividad(line).replace("\r", "").rstrip("\n")
+            if not message:
+                continue
+            if re.search(r'(?i)(?:\berror\b|\bfatal\b|Traceback \(most recent call last\)|❌|\[ERROR)', message):
+                get_logger().error('Lean %s: %s', project_name, message)
+            else:
+                get_logger().info('Lean %s: %s', project_name, message)
+    finally:
+        proceso.stdout.close()
+    return "".join(chunks)
+
+
+def _exigir_derivado_publicar(proyecto, artefacto):
+    from PackPublica.procedencia_formal import exigir_derivado
+    from PckDemuestra.seleccion_md import fuente_derivado
+    fuente = fuente_derivado(proyecto, artefacto)
+    exigir_derivado(fuente, artefacto)
+
+
 def evaluar_lean_proyecto(project_name):
     """Ejecuta Lean y deja su salida y veredicto dentro del proyecto."""
     proyecto = _proyecto_dir(project_name)
@@ -1427,6 +1433,8 @@ def evaluar_lean_proyecto(project_name):
     logs.mkdir(parents=True, exist_ok=True)
 
     lean_principal = proyecto / f"{project_name}.lean"
+    if lean_principal.is_file():
+        _exigir_derivado_publicar(proyecto, lean_principal)
     contenido_lean = (
         lean_principal.read_text(encoding="utf-8", errors="replace")
         if lean_principal.is_file() else ""
@@ -1482,6 +1490,7 @@ def evaluar_lean_proyecto(project_name):
         re.MULTILINE,
     )
     nodo_resultado_id = nodo_match.group(1) if nodo_match else None
+    hash_lean_antes = _sha256_archivo(lean_principal) if lean_principal.is_file() else None
     comando = [
         sys.executable,
         "-m",
@@ -1508,32 +1517,30 @@ def evaluar_lean_proyecto(project_name):
                 errors="replace",
                 bufsize=1,
             )
-            fragmentos_salida = []
-            assert proceso.stdout is not None
-            proceso.stdout.reconfigure(newline="")
-            for caracter in iter(lambda: proceso.stdout.read(1), ""):
-                fragmentos_salida.append(caracter)
-                print(caracter, end="", flush=True)
-            proceso.stdout.close()
+            salida = _capturar_salida_lean(proceso, project_name)
             codigo = proceso.wait()
-            salida = "".join(fragmentos_salida)
             salida = _limpiar_barras_actividad(salida)
             salida = salida.replace("\r\n", "\n").replace("\r", "\n")
         except OSError as exc:
             salida = f"No se pudo iniciar la evaluacion Lean: {exc}\n"
             codigo = 127
 
+    hash_lean_despues = _sha256_archivo(lean_principal) if lean_principal.is_file() else None
+    if hash_lean_antes != hash_lean_despues:
+        codigo = 3
+        salida += "\nEl Lean generado cambio durante la compilacion; no se certifica esta ejecucion.\n"
+    if codigo == 0:
+        _exigir_derivado_publicar(proyecto, lean_principal)
     log = logs / f"LEAN_{project_name}.log"
     log.write_text(salida, encoding="utf-8")
-    detalle_lean_origen = PROJECT_ROOT / "logs" / f"lean_{project_name}_detalle.log"
+    # El detalle pertenece a este proceso. Nunca copiar un registro historico.
     detalle_lean = logs / f"LEAN_{project_name}_DETALLE.log"
-    if detalle_lean_origen.is_file():
-        shutil.copy2(detalle_lean_origen, detalle_lean)
+    detalle_lean.write_text(salida, encoding="utf-8")
 
+    from PckDemuestra.proyecto import archivos_lean_actuales
     archivos_lean = sorted(
         str(path.relative_to(proyecto))
-        for path in proyecto.rglob("*.lean")
-        if ".lake" not in path.parts and "__pycache__" not in path.parts
+        for path in archivos_lean_actuales(proyecto)
     )
     compilacion_correcta = codigo == 0 and bool(archivos_lean)
     aprobado = bool(
@@ -1571,9 +1578,14 @@ def evaluar_lean_proyecto(project_name):
             "COMPILA; FORMALIZACION AUTOMATICA INCOMPLETA; DEMOSTRACION NO CERTIFICADA"
         )
         tipo_fallo = None
-        diagnostico = (
-            "Lean comprobo la sintaxis y los tipos de la traduccion generada. "
-            "La compilacion no demuestra por si sola el teorema."
+        pendientes_generador = list(dict.fromkeys(
+            str(item['node']) for item in auditoria_lean.get('pending_proof_details', [])
+            if isinstance(item, dict) and item.get('node')
+        ))
+        diagnostico = "Compilación Lean correcta. " + (
+            f"Derivaciones pendientes: {len(pendientes_generador)} "
+            + "(" + ", ".join(pendientes_generador) + ")."
+            if pendientes_generador else "Consultar el alcance de la prueba en el informe."
         )
         accion = (
             "Consultar las obligaciones deductivas Lean no certificadas; "
@@ -1695,6 +1707,10 @@ def evaluar_lean_proyecto(project_name):
             str(detalle_lean.relative_to(proyecto))
             if detalle_lean.is_file() else None
         ),
+        "evaluation_run_id": os.environ.get("PUBLICAR_BUILD_ID"),
+        "compiled_source_sha256": hash_lean_despues,
+        "compiler_log_sha256": _sha256_archivo(log),
+        "detailed_log_current_run": True,
         "scope": alcance,
         "adec": estado_adec,
         "formalization_status": estado_formalizacion,
@@ -1715,83 +1731,27 @@ def evaluar_lean_proyecto(project_name):
         "conditional_premises": premisas_condicionales,
         "deductive_obligations": obligaciones_deductivas,
     }
-    certificado_parcial_path = (
-        evaluaciones / f"CERTIFICADO_PARCIAL_LEAN_{project_name}.json"
+    from PckDemuestra.evidencia_lean import evidencia_declaraciones_actuales
+    certificado_parcial_valido = evidencia_declaraciones_actuales(
+        contenido_lean, aseveraciones, compilacion_correcta, hash_lean_antes, hash_lean_despues,
     )
-    certificado_parcial_valido = None
-    if certificado_parcial_path.is_file():
-        try:
-            certificado_parcial = json.loads(
-                certificado_parcial_path.read_text(encoding="utf-8")
-            )
-            ultima_linea = certificado_parcial.get("certified_prefix_last_line")
-            huella_esperada = certificado_parcial.get("certified_prefix_sha256")
-            prefijo_actual = None
-            if isinstance(ultima_linea, int) and ultima_linea > 0:
-                prefijo_actual = "\n".join(
-                    contenido_lean.splitlines()[:ultima_linea]
-                )
-            huella_actual = (
-                hashlib.sha256(prefijo_actual.encode("utf-8")).hexdigest()
-                if prefijo_actual is not None else None
-            )
-            certificado_por_nodos = (
-                certificado_parcial.get("certificate_type")
-                in {
-                    "LEAN_KERNEL_NODEWISE_CONDITIONAL_DECLARATIONS",
-                    "LEAN_KERNEL_NODEWISE_ELABORATION",
-                }
-            )
-            fuente_actual_sha256 = hashlib.sha256(
-                contenido_lean.encode("utf-8")
-            ).hexdigest()
-            coincide_fuente = (
-                certificado_parcial.get("source_sha256") == fuente_actual_sha256
-                if certificado_por_nodos else
-                bool(huella_esperada and huella_actual == huella_esperada)
-            )
-            if (
-                certificado_parcial.get("status") == "CERTIFICADO_PARCIAL"
-                and coincide_fuente
-            ):
-                _adec_compatibilizar(
-                    project_name,
-                    certificado_parcial,
-                    "lean_partial_kernel_certificate",
-                    f"CERTIFICADO_PARCIAL_LEAN_{project_name}",
-                    "Certificado parcial independiente del kernel Lean",
-                    (
-                        "Conserva las declaraciones aceptadas por el kernel y "
-                        "separa los errores de traduccion y los nodos no determinados."
-                    ),
-                    certificado_parcial.get("certified_nodes", []),
-                )
-                contenido_certificado = (
-                    json.dumps(certificado_parcial, ensure_ascii=False, indent=2) + "\n"
-                )
-                certificado_parcial_path.write_text(
-                    contenido_certificado,
-                    encoding="utf-8",
-                )
-                (proyecto / certificado_parcial_path.name).write_text(
-                    contenido_certificado,
-                    encoding="utf-8",
-                )
-                certificado_parcial_valido = certificado_parcial
-                datos["partial_kernel_certificate"] = certificado_parcial
-            else:
-                datos["partial_kernel_certificate"] = {
-                    "status": "DESCARTADO_DESACTUALIZADO",
-                    "diagnosis": (
-                        "El certificado parcial no coincide con el prefijo Lean "
-                        "actual y no se usa como evidencia."
-                    ),
-                }
-        except (OSError, json.JSONDecodeError):
-            datos["partial_kernel_certificate"] = {
-                "status": "ERROR_EVALUADOR",
-                "diagnosis": "El certificado parcial no contiene JSON valido.",
-            }
+    certificado_parcial_valido.update(
+        issued_on=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        source_file=lean_principal.name, source_sha256=hash_lean_despues,
+        kernel_exit_code=codigo, kernel_log_sha256=_sha256_archivo(log),
+        toolchain=(PROJECT_ROOT / "lean-toolchain").read_text(encoding="utf-8").strip(),
+    )
+    _adec_compatibilizar(
+        project_name, certificado_parcial_valido, "lean_partial_kernel_certificate",
+        f"CERTIFICADO_PARCIAL_LEAN_{project_name}",
+        "Resultado parcial de la ejecucion actual de Lean",
+        certificado_parcial_valido["diagnosis"], certificado_parcial_valido["certified_nodes"],
+    )
+    contenido_certificado = json.dumps(certificado_parcial_valido, ensure_ascii=False, indent=2) + "\n"
+    nombre_certificado = f"CERTIFICADO_PARCIAL_LEAN_{project_name}.json"
+    for carpeta_certificado in (proyecto, evaluaciones):
+        (carpeta_certificado / nombre_certificado).write_text(contenido_certificado, encoding="utf-8")
+    datos["partial_kernel_certificate"] = certificado_parcial_valido
     nodos_certificados_parciales = set(
         certificado_parcial_valido.get("certified_nodes", [])
         if certificado_parcial_valido else []
@@ -1875,7 +1835,7 @@ def evaluar_lean_proyecto(project_name):
     ) or "No hay marcadores individuales; la evaluacion disponible es global."
     if certificado_parcial_valido:
         lista_certificada = "\n".join(
-            f"- `{item['node']}` como `{item['theorem']}`; hipotesis: "
+            f"- `{item['node']}` como `{item['theorem']}`; hipótesis: "
             + (
                 ", ".join(f"`{hipotesis}`" for hipotesis in item["hypotheses"])
                 if item.get("hypotheses") else "ninguna"
@@ -1935,21 +1895,21 @@ def evaluar_lean_proyecto(project_name):
         for item in obligaciones_informadas
     ) or "No se registraron pasos deductivos independientes."
     informe = "\n".join([
-        f"# Evaluacion Lean - {project_name}",
+        f"# Evaluación Lean - {project_name}",
         "",
         "## Veredicto",
         "",
         f"**{veredicto}**",
         "",
         f"Fecha UTC: `{fecha}`",
-        f"Codigo de salida: `{codigo}`",
-        f"Compilacion integral Lean: **{'CORRECTA' if compilacion_correcta else 'NO CORRECTA'}**",
-        f"Cobertura de traduccion validada: **{cobertura_texto}**",
+        f"Código de salida: `{codigo}`",
+        f"Compilación integral Lean: **{'CORRECTA' if compilacion_correcta else 'NO CORRECTA'}**",
+        f"Cobertura de traducción validada: **{cobertura_texto}**",
         f"Cobertura declarada por el generador: **{'COMPLETA' if cobertura_traduccion_completa else 'PARCIAL'}**",
         f"Salida completa: `{log.relative_to(proyecto)}`",
-        f"Diagnostico: {diagnostico}",
-        f"Accion: {accion}",
-        f"Estado matematico: **{'VERIFICADO' if aprobado else 'NO DETERMINADO'}**. "
+        f"Diagnóstico: {diagnostico}",
+        f"Acción: {accion}",
+        f"Estado matemático: **{'VERIFICADO' if aprobado else 'NO DETERMINADO'}**. "
         "Un fallo de traduccion o de prueba no es una contradiccion del Markdown.",
         "",
         "## Archivos Lean evaluados",
@@ -1960,11 +1920,11 @@ def evaluar_lean_proyecto(project_name):
         "",
         f"`{teorema_resultado}`" if teorema_resultado else "No identificado.",
         f"Resultado no certificado: `{resultado_pendiente}`" if resultado_pendiente else "",
-        f"Construccion validada completa: **{'si' if construccion_validada else 'no'}**",
-        f"Construccion declarada completa por el generador: **{'si' if construccion_completa else 'no'}**",
-        f"Demostracion validada completa: **{'si' if demostracion_validada else 'no'}**",
+        f"Construcción validada completa: **{'si' if construccion_validada else 'no'}**",
+        f"Construcción declarada completa por el generador: **{'si' if construccion_completa else 'no'}**",
+        f"Demostración validada completa: **{'si' if demostracion_validada else 'no'}**",
         "",
-        "## Certificacion parcial del kernel",
+        "## Certificación parcial del kernel",
         "",
         resumen_certificacion_parcial,
         "",
@@ -2012,6 +1972,12 @@ def evaluar_lean_proyecto(project_name):
         "",
     ])
     veredicto_md = evaluaciones / f"LEAN_{project_name}.md"
+    from PackPublica.scientific_review import report_with_review
+    informe = report_with_review(informe, datos.get('scientific_review_notice'))
+    # La compilacion se anuncia antes del aviso metodologico y del veredicto.
+    titulo, _, cuerpo = informe.partition('\n')
+    estado_compilacion = 'COMPILA CORRECTAMENTE' if compilacion_correcta else 'NO COMPILA CORRECTAMENTE'
+    informe = titulo + '\n\n**Lean: ' + estado_compilacion + '**\n\n' + cuerpo.lstrip('\n')
     veredicto_md.write_text(
         informe + "## Trazas de obligaciones\n\n" + _trazas_markdown(trazas, "../"),
         encoding="utf-8",
@@ -2033,8 +1999,8 @@ def evaluar_lean_proyecto(project_name):
     )
     if cobertura_traduccion_completa and not cobertura_traduccion_validada:
         print("  Cobertura declarada por el generador: COMPLETA; no confirmada por Lean.")
-    print(f"  Diagnostico: {diagnostico}")
-    print(f"  Estado matematico: {'VERIFICADO' if aprobado else 'NO DETERMINADO'}; no hay refutacion formal.")
+    print(f"  Diagnóstico: {diagnostico}")
+    print(f"  Estado matemático: {'VERIFICADO' if aprobado else 'NO DETERMINADO'}; no hay refutacion formal.")
     if certificado_parcial_valido:
         print(
             "  Certificacion parcial Lean conservada: "
@@ -2047,7 +2013,7 @@ def evaluar_lean_proyecto(project_name):
         )
     for item in premisas_condicionales:
         print(f"  Premisa condicional pendiente: {item['node']} ({item['location']}); A y B son necesarios para concluir C.")
-    print(f"  Accion: {accion}")
+    print(f"  Acción: {accion}")
     print(f"  Veredicto: {enlace_archivo(veredicto_md)}")
     print(
         "  Evidencias preparadas para la web: "
@@ -2068,6 +2034,10 @@ def evaluar_lean_proyectos(project_names):
 def _trazas_enlaces_prolog(proyecto, project_name, enlaces, salida):
     fuente = proyecto / f"{project_name}.extracted.json"
     programa = proyecto / f"{project_name}.pl"
+    if fuente.is_file():
+        _exigir_derivado_publicar(proyecto, fuente)
+    if programa.is_file():
+        _exigir_derivado_publicar(proyecto, programa)
     grafo = json.loads(fuente.read_text(encoding="utf-8")) if fuente.is_file() else {}
     nodos = {
         re.sub(r"[^a-z0-9_]+", "_", str(node.get("id", "")).lower()).strip("_"): node
@@ -2145,6 +2115,7 @@ def evaluar_prolog_json_inicial(project_name):
     }
     output = ""
     if source.is_file():
+        _exigir_derivado_publicar(proyecto, source)
         initial = json.loads(source.read_text(encoding="utf-8"))
         _normalizar_relaciones_adec(initial)
         try:
@@ -2231,7 +2202,11 @@ def evaluar_prolog_proyecto(project_name):
     evaluaciones.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
     programa = proyecto / f"{project_name}.pl"
+    if programa.is_file():
+        _exigir_derivado_publicar(proyecto, programa)
     lean_principal = proyecto / f"{project_name}.lean"
+    if lean_principal.is_file():
+        _exigir_derivado_publicar(proyecto, lean_principal)
     auditor_lean = PROJECT_ROOT / "PckDemuestra" / "audita_lean.pl"
     auditoria_lean_codigo = None
     auditoria_lean_salida = ""
@@ -2387,8 +2362,8 @@ def evaluar_prolog_proyecto(project_name):
     veredicto_json = evaluaciones / f"PROLOG_{project_name}.json"
     veredicto_json.write_text(json.dumps(datos, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     informe = "\n".join([
-        f"# Evaluacion Prolog — {project_name}", "", "## Veredicto", "",
-        f"**{veredicto}**", "", f"Codigo de salida: `{codigo}`", "",
+        f"# Evaluación Prolog — {project_name}", "", "## Veredicto", "",
+        f"**{veredicto}**", "", f"Código de salida: `{codigo}`", "",
         "## Diagnostico", "", diagnostico, "", "## Enlaces ausentes", "",
         "\n".join(
             f"- `{item['node']}` usa `{item['symbol']}` definido en `{item['provider']}` sin enlazarlo."
@@ -2397,6 +2372,8 @@ def evaluar_prolog_proyecto(project_name):
         "## Alcance", "", datos["scope"], "",
     ])
     veredicto_md = evaluaciones / f"PROLOG_{project_name}.md"
+    from PackPublica.scientific_review import report_with_review
+    informe = report_with_review(informe, datos.get('scientific_review_notice'))
     veredicto_md.write_text(
         informe + "\n## Trazas de enlaces\n\n" + _trazas_prolog_markdown(trazas, "../"),
         encoding="utf-8",
@@ -2410,8 +2387,8 @@ def evaluar_prolog_proyecto(project_name):
     print(f"  Evaluacion Prolog {project_name}: {veredicto} (codigo {codigo})")
     for item in enlaces_ausentes:
         print(f"  Enlace ausente: {item['node']} -> {item['provider']} ({item['symbol']})")
-    print(f"  Diagnostico: {diagnostico}")
-    print(f"  Accion: {accion}")
+    print(f"  Diagnóstico: {diagnostico}")
+    print(f"  Acción: {accion}")
     # Un error de este auditor pertenece exclusivamente a este auditor.
     # Se conserva en sus informes/logs, pero NO debe impedir que las demas
     # herramientas independientes ejecuten y emitan su propio resultado.
@@ -2726,7 +2703,7 @@ def evaluar_prolog_md_directo(project_name):
     )
     arbol_md = "\n".join(f"    {linea}" for linea in arbol.splitlines())
     informe = "\n".join([
-        f"# Evaluacion Prolog directa del Markdown - {project_name}",
+        f"# Evaluación Prolog directa del Markdown - {project_name}",
         "",
         "## Veredicto",
         "",
@@ -2740,7 +2717,7 @@ def evaluar_prolog_md_directo(project_name):
         f"Nodos extraidos: `{datos['nodes_extracted_from_md']}`",
         f"Reglas Deps extraidas: `{datos['dependency_rules_extracted_from_md']}`",
         f"Premisas declaradas: `{datos['declared_premises_from_md']}`",
-        f"Lineas matematicas extraidas: `{datos['formula_lines_extracted_from_md']}`",
+        f"Líneas matemáticas extraídas: `{datos['formula_lines_extracted_from_md']}`",
         f"Dependencias recuperadas del texto de prueba: `{datos['dependencies_recovered_from_proof']}`",
         f"SHA-256 del Markdown: `{datos['input_sha256']}`",
         f"SHA-256 del auditor: `{datos['auditor_sha256']}`",
@@ -2773,7 +2750,7 @@ def evaluar_prolog_md_directo(project_name):
             for item in premisas_usadas
         ],
         "",
-        "## Arbol de prueba",
+        "## Árbol de prueba",
         "",
         "```text",
         arbol_md,
@@ -2785,6 +2762,8 @@ def evaluar_prolog_md_directo(project_name):
         "",
     ])
     veredicto_md = evaluaciones / f"PROLOG_MD_DIRECTO_{project_name}.md"
+    from PackPublica.scientific_review import report_with_review
+    informe = report_with_review(informe, datos.get('scientific_review_notice'))
     veredicto_md.write_text(informe, encoding="utf-8")
     (proyecto / veredicto_md.name).write_text(informe, encoding="utf-8")
     for archivo in (veredicto_json, log):
@@ -2815,6 +2794,7 @@ def evaluar_formalizaciones_proyectos(project_names):
     satisfactorios.
     """
     resultados = []
+    errores_ejecucion = []
     for project_spec in project_names:
         project_name = _nombre_proyecto_web(project_spec)
 
@@ -2905,7 +2885,8 @@ def evaluar_formalizaciones_proyectos(project_names):
             )
 
         cerrado = (
-            lean_ok
+            ejecucion_completa
+            and lean_ok
             and prolog_ok
             and prolog_md_ok
             and cierre == "CERRADO"
@@ -2915,35 +2896,32 @@ def evaluar_formalizaciones_proyectos(project_names):
             emitir_certificado_proyecto(project_name)
         if ejecucion_completa and hash_fuente and cierre != "ERROR_INTERNO":
             _marcar_evaluacion_terminada(project_name, hash_fuente, cerrado)
+        if not ejecucion_completa:
+            errores_ejecucion.append(project_name)
         resultados.append(cerrado)
 
+    if errores_ejecucion:
+        raise RuntimeError('Evaluacion interrumpida por error interno en: '
+                           + ', '.join(errores_ejecucion)
+                           + '. Los resultados parciales se conservan; no es una refutacion del MD.')
     return all(resultados)
 
 
-def preparar_json_publico_no_certificado(project_name):
+def _generar_json_publico_desde_md(project_name):
+    """PUBLICAR genera el JSON publico desde el MD, sin resultados prestados."""
     proyecto = _proyecto_dir(project_name)
-    fuentes = {
-        "documento": proyecto / f"{project_name}.extracted.json",
-        "lean": proyecto / f"LEAN_{project_name}.json",
-        "prolog": proyecto / f"PROLOG_{project_name}.json",
-        "auditoria": proyecto / f"AUDITORIA_{project_name}.json",
-    }
-    faltantes = [str(path) for path in fuentes.values() if not path.is_file()]
-    if faltantes:
-        raise FileNotFoundError("No se publica una evaluacion incompleta sin informes: " + ", ".join(faltantes))
-    contenido = fuentes["documento"].read_text(encoding="utf-8")
-    json.loads(contenido)
-    definitivo = proyecto / f"{project_name}.json"
-    if definitivo.is_file():
-        backup_dir = PROJECT_ROOT / "backups" / "json_publico_anterior"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        backup = backup_dir / f"{project_name}.json"
-        if not backup.exists():
-            shutil.copy2(definitivo, backup)
-    temporal = definitivo.with_suffix(".json.tmp")
-    temporal.write_text(contenido.rstrip() + "\n", encoding="utf-8")
-    os.replace(temporal, definitivo)
-    print(f"  JSON publico independiente: {enlace_archivo(definitivo)}")
+    fuente = fuente_principal(proyecto)
+    if fuente is None:
+        raise ValueError("Falta el MD actual para generar el JSON publico.")
+    destino = proyecto / f"{project_name}.json"
+    Md(Articulo(fuente)).json().save(destino)
+    _exigir_derivado_publicar(proyecto, destino)
+    print(f"  JSON publico generado desde MD por PUBLICAR: {enlace_archivo(destino)}")
+    return destino
+
+
+def preparar_json_publico_no_certificado(project_name):
+    return _generar_json_publico_desde_md(project_name)
 
 
 def _clasificacion_evaluacion_lean(lean):
@@ -3008,7 +2986,7 @@ def _clasificar_fallos_lean_por_nodo(lean_source, lean_log, failed_nodes):
             color = "gray"
             detail = (
                 "El evaluador no cerro el objetivo formalizado; esto no refuta "
-                "el argumento del Markdown. Diagnostico: " + joined
+                "el argumento del Markdown. Diagnóstico: " + joined
             )
         else:
             state = "NO_DETERMINADO"
@@ -3034,6 +3012,7 @@ def auditar_cierre_proyecto(project_name):
     logs = proyecto / "logs"
     evaluaciones.mkdir(parents=True, exist_ok=True)
     logs.mkdir(parents=True, exist_ok=True)
+    _exigir_derivado_publicar(proyecto, proyecto / f"{project_name}.extracted.json")
     grafo = json.loads((proyecto / f"{project_name}.extracted.json").read_text(encoding="utf-8"))
     lean = json.loads((proyecto / f"LEAN_{project_name}.json").read_text(encoding="utf-8"))
     prolog = json.loads((proyecto / f"PROLOG_{project_name}.json").read_text(encoding="utf-8"))
@@ -3107,13 +3086,17 @@ def auditar_cierre_proyecto(project_name):
                 "dependencies": list(nodo.get("deps", [])),
             })
 
-    detalle_lean = proyecto / "logs" / f"LEAN_{project_name}_DETALLE.log"
-    resumen_lean = proyecto / f"LEAN_{project_name}.log"
-    lean_log_path = detalle_lean if detalle_lean.is_file() else resumen_lean
-    lean_log = lean_log_path.read_text(encoding="utf-8", errors="replace")
-    hipotesis_abiertas = sorted(set(re.findall(r"\((h[A-Za-z0-9_']*)\s*:\s*([^\)]+)\)", lean_log)))
-    axiomas_match = re.search(r"depends on axioms:\s*\[([^\]]*)\]", lean_log, re.IGNORECASE)
-    axiomas = [x.strip() for x in axiomas_match.group(1).split(",") if x.strip()] if axiomas_match else []
+    # Validate the current artifact and exact compiler output before audit.
+    from PckDemuestra.salida_lean_actual import revisar_salida_actual
+    lean_log_path = proyecto / "logs" / f"LEAN_{project_name}.log"
+    _exigir_derivado_publicar(proyecto, proyecto / f"{project_name}.lean")
+    salida_actual = revisar_salida_actual(
+        lean, proyecto / f"{project_name}.lean", lean_log_path,
+        os.environ.get("PUBLICAR_BUILD_ID"),
+    )
+    lean_log = lean_log_path.read_text(encoding='utf-8', errors='replace') if salida_actual['current_output'] else ''
+    hipotesis_abiertas = salida_actual['hypotheses']
+    axiomas = salida_actual['axioms']
     lean_source = (proyecto / f"{project_name}.lean").read_text(
         encoding="utf-8", errors="replace"
     )
@@ -3127,6 +3110,7 @@ def auditar_cierre_proyecto(project_name):
     nodos_verificados = set(lean.get("verified_json_nodes") or [])
     obligaciones_semanticas = list(prolog_md.get("open_obligations") or [])
     comprobaciones = {
+        "compilacion_lean_correcta": lean.get("compiled") is True,
         "objetivo_existe": objetivo in nodos,
         "dependencias_resueltas": not faltantes,
         "sin_ciclos": not ciclos,
@@ -3140,10 +3124,13 @@ def auditar_cierre_proyecto(project_name):
         "prolog_md_directo_aprobado": prolog_md.get("passed") is True,
         "obligaciones_semanticas_cerradas": not obligaciones_semanticas,
         "nodo_lean_coincide": lean.get("result_json_node") == objetivo,
-        "dependencias_lean_internalizadas": not hipotesis_abiertas,
+        "dependencias_lean_internalizadas": salida_actual["internalized"],
+        "salida_lean_vigente": salida_actual["current_output"],
         "sin_pendientes_ya_demostrados": not pendientes_con_antecedentes,
         "sin_marcadores_no_certificables": not marcadores_no_certificables,
     }
+    from PckDemuestra.estados_auditoria import estados_controles
+    estados_comprobaciones = estados_controles(comprobaciones, lean)
     if all(comprobaciones.values()):
         veredicto = "CERRADO"
     else:
@@ -3208,6 +3195,12 @@ def auditar_cierre_proyecto(project_name):
             ),
         },
     ]
+    if not salida_actual['current_output']:
+        clasificaciones.append({
+            'evaluator':'Auditoria Lean', 'state':'SALIDA_COMPILADOR_NO_VIGENTE',
+            'category':'tool_error', 'color':'blue',
+            'detail':'La salida no esta vinculada al Lean y a la ejecucion actuales; repetir la evaluacion. No es una refutacion del Markdown.',
+        })
     if errores_tecnicos_lean:
         numero_tecnicos = len(errores_tecnicos_lean)
         etiqueta_tecnicos = "nodo" if numero_tecnicos == 1 else "nodos"
@@ -3272,6 +3265,8 @@ def auditar_cierre_proyecto(project_name):
         "project": project_name, "tool": "DEMUESTRA Closure Audit",
         "generated_on": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "verdict": veredicto, "goal": objetivo, "checks": comprobaciones,
+        "check_states": estados_comprobaciones,
+        "check_state_scope": "Estado de los controles; PENDIENTE no significa refutacion del Markdown.",
         "certificate_eligible": veredicto == "CERRADO",
         "certificate_blockers": bloqueos_certificado,
         "classifications": clasificaciones,
@@ -3280,6 +3275,8 @@ def auditar_cierre_proyecto(project_name):
         "missing_dependencies": faltantes, "cycles": ciclos,
         "pending_with_demonstrated_dependencies": pendientes_con_antecedentes,
         "open_lean_hypotheses": [{"name": n, "type": t.strip()} for n, t in hipotesis_abiertas],
+        "lean_output_current": salida_actual['current_output'],
+        "lean_dependency_status": salida_actual['status'],
         "lean_axioms": axiomas,
         "lean_axioms_status": (
             "INFORMADOS" if axiomas else
@@ -3313,9 +3310,12 @@ def auditar_cierre_proyecto(project_name):
     )
     audit_json = evaluaciones / f"AUDITORIA_{project_name}.json"
     audit_json.write_text(json.dumps(datos, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    checks_md = "\n".join(f"- {'PASS' if ok else 'FAIL'} `{k}`" for k, ok in comprobaciones.items())
+    checks_md = "\n".join(f"- {estados_comprobaciones[k]} `{k}`" for k in comprobaciones)
     roots_md = "\n".join(f"- `{r}`" for r in raices) or "- Ninguna"
-    open_md = "\n".join(f"- `{n}: {t.strip()}`" for n, t in hipotesis_abiertas) or "- Ninguna"
+    open_md = "\n".join(f"- `{n}: {t.strip()}`" for n, t in hipotesis_abiertas) or (
+        "- Objetivo final aun no emitido; no hay una firma final que auditar."
+        if not salida_actual['result_available'] else "- Ninguna"
+    )
     pending_md = "\n".join(
         f"- `{item['node']}` depende de: " + ", ".join(f"`{dep}`" for dep in item["dependencies"])
         for item in pendientes_con_antecedentes
@@ -3334,7 +3334,7 @@ def auditar_cierre_proyecto(project_name):
     no_hacer_md = "\n".join(
         f"- {item}" for item in recomendacion["do_not"]
     )
-    informe = f"""# Auditoria final — {project_name}
+    informe = f"""# Auditoría final — {project_name}
 
 ## Veredicto
 
@@ -3350,7 +3350,7 @@ forma parte del veredicto.
 
 {checks_md}
 
-## Clasificacion visual y semantica
+## Clasificación visual y semántica
 
 {clasificaciones_md}
 
@@ -3365,11 +3365,11 @@ forma parte del veredicto.
 
 {obligaciones_md}
 
-## Raices utilizadas
+## Raíces utilizadas
 
 {roots_md}
 
-## Dependencias declaradas como parametros en Lean
+## Dependencias declaradas como parámetros en Lean
 
 {open_md}
 
@@ -3388,9 +3388,9 @@ antecedentes demostrados antes de poder publicarse como pendiente.
 
 {', '.join(axiomas) if axiomas else ('Ninguno informado' if lean.get('passed') is True else 'No determinados: Lean no completo una verificacion global valida.')}
 
-## Recomendacion prioritaria
+## Recomendación prioritaria
 
-**Accion:** {recomendacion['primary_action']}
+**Acción:** {recomendacion['primary_action']}
 
 **Impacto esperado:** {recomendacion['expected_impact']}
 
@@ -3405,6 +3405,8 @@ antecedentes demostrados antes de poder publicarse como pendiente.
 {no_hacer_md}
 """
     audit_md = evaluaciones / f"AUDITORIA_{project_name}.md"
+    from PackPublica.scientific_review import report_with_review
+    informe = report_with_review(informe, datos.get('scientific_review_notice'))
     audit_md.write_text(informe, encoding="utf-8")
     audit_log = logs / f"AUDITORIA_{project_name}.log"
     audit_log.write_text(json.dumps(datos, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -3417,30 +3419,8 @@ antecedentes demostrados antes de poder publicarse como pendiente.
 
 
 def consolidar_json_final(project_name):
-    """Publica sin mezclar en el JSON resultados de Lean o Prolog."""
-    proyecto = _proyecto_dir(project_name)
-    provisional = proyecto / f"{project_name}.extracted.json"
-    definitivo = proyecto / f"{project_name}.json"
-    lean_path = proyecto / f"LEAN_{project_name}.json"
-    prolog_path = proyecto / f"PROLOG_{project_name}.json"
-    audit_path = proyecto / f"AUDITORIA_{project_name}.json"
-
-    requeridos = (provisional, lean_path, prolog_path, audit_path)
-    faltantes = [str(path) for path in requeridos if not path.is_file()]
-    if faltantes:
-        raise FileNotFoundError(
-            "No se puede consolidar el JSON final; faltan: " + ", ".join(faltantes)
-        )
-
-    contenido = provisional.read_text(encoding="utf-8")
-    json.loads(contenido)
-    temporal = definitivo.with_suffix(".json.tmp")
-    temporal.write_text(contenido.rstrip() + "\n", encoding="utf-8")
-    json.loads(temporal.read_text(encoding="utf-8"))
-    os.replace(temporal, definitivo)
-    print(f"  JSON final independiente: {enlace_archivo(definitivo)}")
-    print("  Los informes Lean, Prolog y de auditoria permanecen separados.")
-    return definitivo
+    """El JSON formal sigue independiente de los resultados de los evaluadores."""
+    return _generar_json_publico_desde_md(project_name)
 
 
 def _sha256_archivo(path):
@@ -3486,6 +3466,10 @@ def emitir_certificado_proyecto(project_name):
     evidencias = {}
     for path in requeridos:
         evidencias[str(path.relative_to(proyecto))] = _sha256_archivo(path)
+    from PackPublica.licencia_autor import preparar_markdown_publicado
+    md_publicado = preparar_markdown_publicado(fuente_path, proyecto / "logs/publicar_export")
+    evidencias_publicacion = dict(evidencias)
+    evidencias_publicacion[fuente_path.name] = _sha256_archivo(md_publicado)
     fecha = datetime.now(timezone.utc).isoformat(timespec="seconds")
     certificado = {
         "schema_version": 1,
@@ -3501,6 +3485,8 @@ def emitir_certificado_proyecto(project_name):
         "root_facts": auditoria.get("root_facts", []),
         "checks": auditoria.get("checks", {}),
         "evidence_sha256": evidencias,
+        "published_artifact_sha256": evidencias_publicacion,
+        "canonical_markdown_bytes": fuente_path.stat().st_size,
         "scope": (
             "Certifica que los artefactos formales identificados por estos hashes "
             "superaron el kernel Lean, la auditoria estructural Prolog y la puerta "
@@ -3612,6 +3598,11 @@ def plan_adjuntos_proyecto(project_name):
             files.append((archivo, remoto))
         index = _index_proyectos_web()
         files.append((index, f"/estradad.es/teorias/pdf/DEMUESTRA/proyectos/{proyecto.name}/index.php"))
+    from PckDemuestra.informes_editoriales import archivos_audio
+    for archivo in archivos_audio(proyecto, project_name):
+        relativa = archivo.relative_to(proyecto).as_posix()
+        remoto = f"/estradad.es/teorias/pdf/DEMUESTRA/proyectos/{proyecto.name}/{relativa}"
+        files.append((archivo, remoto))
     manifest = _proyecto_dir(project_name) / "publicacion_adjuntos.txt"
     if not manifest.is_file():
         return files
@@ -3656,6 +3647,14 @@ def publicar_adjuntos_proyecto(ftp, project_name):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--informes-pdf":
+        from PckDemuestra.informes_editoriales import generar_informes
+        nombre = _nombre_proyecto_web(sys.argv[2])
+        if not _proyecto_dir(nombre).is_dir():
+            raise SystemExit("Proyecto inexistente.")
+        informes = generar_informes(_proyecto_dir(nombre), nombre)
+        print(f"{len(informes)} informes PDF generados; Markdown de audiolectura en md/. Sin cambiar evaluaciones.")
+        sys.exit(0)
     if len(sys.argv) == 2 and sys.argv[1] == "--sincronizar-indices":
         nombres = _nombres_proyectos(PROJECT_ROOT / "Proyectos") + _nombres_proyectos(PROJECT_ROOT / "YaEvaluado")
         for path in sincronizar_indices_web(nombres):
@@ -3721,6 +3720,11 @@ if __name__ == "__main__":
         )
         sys.exit(0)
 
+    # Todas las entradas formales de esta ejecucion deben haberse generado
+    # en ella, incluso cuando MD y generador coincidan con una ejecucion previa.
+    from uuid import uuid4
+    os.environ["PUBLICAR_BUILD_ID"] = uuid4().hex
+
     _forzados_cli, _argv_limpio = _extraer_proyectos_forzados_cli(sys.argv)
     PROYECTOS_FORZADOS_WEB.update(_forzados_cli)
     seleccion_aislada = "--solo-proyecto" in _argv_limpio
@@ -3754,6 +3758,7 @@ if __name__ == "__main__":
                     f"{_project_name}\\anterior"
                 )
 
+    publication_plan("DEMUESTRA", web=bool(TEST & 64), zenodo=bool(TEST & 8))
     p = Publicar(__file__)
 
     preparar_markdowns_demostraciones_web(proyectos_pendientes_ejecucion)
@@ -3784,18 +3789,24 @@ if __name__ == "__main__":
             nombre = Path(md_obj.documento.nombre).with_suffix(".md").name
             fuente = PROJECT_ROOT / nombre
             proyecto = Path(nombre).stem
+            if seleccion_aislada and proyecto not in proyectos_pendientes_ejecucion:
+                continue
+            if p.es_libro(fuente):
+                # El libro se decide desde su Markdown principal en PUBLICAR;
+                # no se aplica aquí un segundo control de capítulos.
+                seleccionados.append(md_obj)
+                continue
             if not _es_markdown_demostracion(fuente):
                 print(aviso_no_demostracion(fuente))
                 if _forzado_todos() or not _documento_raiz_vigente(nombre, _sha256_archivo(fuente)):
                     seleccionados.append(md_obj)
+                else:
+                    document_status("⏭️", fuente)
                 continue
             if proyecto in proyectos_conocidos:
                 if proyecto not in proyectos_pendientes_ejecucion:
-                    print(f"  Se omite proyecto ya evaluado sin cambios: {enlace_archivo(fuente)}")
+                    document_status("⏭️", fuente)
                     continue
-            elif not _forzado_todos() and _documento_raiz_vigente(nombre, _sha256_archivo(fuente)):
-                print(f"  Se omite documento raiz sin cambios: {enlace_archivo(fuente)}")
-                continue
             seleccionados.append(md_obj)
         md_objects = seleccionados
 
@@ -3809,80 +3820,85 @@ if __name__ == "__main__":
             tipo = type(doc).__name__
             # print(f"\nProcesando: {doc.nombre} ({tipo})")
             try:
-                nombre_fuente = Path(doc.nombre).with_suffix(".md").name
-                fuente = PROJECT_ROOT / nombre_fuente
-                hash_fuente = _sha256_archivo(fuente)
-                es_proyecto = Path(nombre_fuente).stem in proyectos_pendientes_ejecucion
-                md_obj.forzado = _forzado_todos() or (es_proyecto and _proyecto_forzado(fuente.stem))
-                if hasattr(md_obj, "generar_derivados"):
-                    # Los documentos editoriales no entran en la ruta formal.
-                    if es_proyecto:
-                        project_name = Path(nombre_fuente).stem
-                        derivados, diagnostico = _generar_derivados_publicables(
-                            md_obj, fuente, project_name,
-                        )
-                        if diagnostico is not None:
-                            fallos_traduccion[project_name] = diagnostico
-                            print(
-                                f"  [ERROR HERRAMIENTA] {project_name}: fallo de traduccion Lean. "
-                                "No es un error cientifico demostrado del MD. "
-                                "La publicacion continua; certificacion pendiente."
+                with document_work(doc.md):
+                    nombre_fuente = Path(doc.nombre).with_suffix(".md").name
+                    fuente = PROJECT_ROOT / nombre_fuente
+                    hash_fuente = _sha256_archivo(fuente)
+                    es_proyecto = Path(nombre_fuente).stem in proyectos_pendientes_ejecucion
+                    md_obj.forzado = _forzado_todos() or (es_proyecto and _proyecto_forzado(fuente.stem))
+                    if isinstance(doc, Libro):
+                        if not _es_markdown_demostracion(fuente) and not md_obj.forzado and doc.trabajo_vigente(page_size=PAGE_SIZE):
+                            continue
+                        md_obj.forzado = True
+
+                    if hasattr(md_obj, "generar_derivados"):
+                        # Los documentos editoriales no entran en la ruta formal.
+                        if es_proyecto:
+                            project_name = Path(nombre_fuente).stem
+                            derivados, diagnostico = _generar_derivados_publicables(
+                                md_obj, fuente, project_name,
                             )
-                    else:
-                        derivados = md_obj.generar_derivados(
-                            page_size=PAGE_SIZE, generar_json=False,
-                            generar_lean=False, generar_prolog=False,
-                        )
+                            if diagnostico is not None:
+                                fallos_traduccion[project_name] = diagnostico
+                                get_logger().info(
+                                    'Formatos editoriales disponibles para %s; '
+                                    'traducción Lean y certificación pendientes. '
+                                    'No se emite un juicio sobre la validez del Markdown.', project_name)
+                        else:
+                            derivados = md_obj.generar_derivados(
+                                page_size=PAGE_SIZE, generar_json=False,
+                                generar_lean=False, generar_prolog=False,
+                            )
 
-                    if derivados.get("html") is not None:
+                        if derivados.get("html") is not None:
+                            print(f"  [OK] HTML guardado: {enlace_archivo(PROJECT_ROOT / 'htmls' / fuente.with_suffix('.html').name)}")
+                        else:
+                            print(f"  [OK] HTML ya actualizado: {enlace_archivo(PROJECT_ROOT / 'htmls' / fuente.with_suffix('.html').name)}; no se regenera.")
+
+                        if derivados.get("pdf") is not None:
+                            print(f"  [OK] PDF guardado: {enlace_archivo(PROJECT_ROOT / 'pdfs' / fuente.with_suffix('.pdf').name)}")
+
+                        if derivados.get("docx") is not None:
+                            print(f"  [OK] DOCX guardado: {enlace_archivo(PROJECT_ROOT / 'docxs' / fuente.with_suffix('.docx').name)}; ODT: {enlace_archivo(PROJECT_ROOT / 'odts' / fuente.with_suffix('.odt').name)}")
+
+                        if derivados.get("json") is not None:
+                            print(f"  [OK] JSON generado: {enlace_archivo(PROJECT_ROOT / 'json' / fuente.with_suffix('.json').name)}")
+
+                        if derivados.get("lean") is not None:
+                            print(
+                                f"  [OK] Lean generado: {enlace_archivo(PROJECT_ROOT / 'lean' / fuente.with_suffix('.lean').name)}; DEMUESTRA comprobara "
+                                "su compilacion en la siguiente fase"
+                            )
+                        if derivados.get("prolog") is not None:
+                            print(f"  [OK] Prolog deductivo generado: {enlace_archivo(PROJECT_ROOT / 'prolog' / fuente.with_suffix('.pl').name)}")
+                    else:
+                        html_obj = md_obj.html()
+                        if html_obj is None:
+                            continue
+
+                        html_obj.save()
                         print(f"  [OK] HTML guardado: {enlace_archivo(PROJECT_ROOT / 'htmls' / fuente.with_suffix('.html').name)}")
-                    else:
-                        print(f"  [OK] HTML ya actualizado: {enlace_archivo(PROJECT_ROOT / 'htmls' / fuente.with_suffix('.html').name)}; no se regenera.")
 
-                    if derivados.get("pdf") is not None:
-                        print(f"  [OK] PDF guardado: {enlace_archivo(PROJECT_ROOT / 'pdfs' / fuente.with_suffix('.pdf').name)}")
+                        if html_obj.contenido:
+                            html_obj.pdf(page_size=PAGE_SIZE).save()
+                            print(f"  [OK] PDF guardado: {enlace_archivo(PROJECT_ROOT / 'pdfs' / fuente.with_suffix('.pdf').name)}")
+                            html_obj.docx().save()
+                            print(f"  [OK] DOCX guardado: {enlace_archivo(PROJECT_ROOT / 'docxs' / fuente.with_suffix('.docx').name)}; ODT: {enlace_archivo(PROJECT_ROOT / 'odts' / fuente.with_suffix('.odt').name)}")
+                        else:
+                            print("  [AVISO] HTML vacio, no se generan formatos derivados.")
 
-                    if derivados.get("docx") is not None:
-                        print(f"  [OK] DOCX guardado: {enlace_archivo(PROJECT_ROOT / 'docxs' / fuente.with_suffix('.docx').name)}; ODT: {enlace_archivo(PROJECT_ROOT / 'odts' / fuente.with_suffix('.odt').name)}")
-
-                    if derivados.get("json") is not None:
-                        print(f"  [OK] JSON generado: {enlace_archivo(PROJECT_ROOT / 'json' / fuente.with_suffix('.json').name)}")
-
-                    if derivados.get("lean") is not None:
-                        print(
-                            f"  [OK] Lean generado: {enlace_archivo(PROJECT_ROOT / 'lean' / fuente.with_suffix('.lean').name)}; DEMUESTRA comprobara "
-                            "su compilacion en la siguiente fase"
+                    if isinstance(doc, Libro):
+                        print("  [INFO] Generando articulos individuales...")
+                        doc.generar_articulos_individuales(
+                            output_dir="articulos",
+                            abstract_lang=None,
+                            page_size=PAGE_SIZE
                         )
-                    if derivados.get("prolog") is not None:
-                        print(f"  [OK] Prolog deductivo generado: {enlace_archivo(PROJECT_ROOT / 'prolog' / fuente.with_suffix('.pl').name)}")
-                else:
-                    html_obj = md_obj.html()
-                    if html_obj is None:
-                        continue
 
-                    html_obj.save()
-                    print(f"  [OK] HTML guardado: {enlace_archivo(PROJECT_ROOT / 'htmls' / fuente.with_suffix('.html').name)}")
-
-                    if html_obj.contenido:
-                        html_obj.pdf(page_size=PAGE_SIZE).save()
-                        print(f"  [OK] PDF guardado: {enlace_archivo(PROJECT_ROOT / 'pdfs' / fuente.with_suffix('.pdf').name)}")
-                        html_obj.docx().save()
-                        print(f"  [OK] DOCX guardado: {enlace_archivo(PROJECT_ROOT / 'docxs' / fuente.with_suffix('.docx').name)}; ODT: {enlace_archivo(PROJECT_ROOT / 'odts' / fuente.with_suffix('.odt').name)}")
-                    else:
-                        print("  [AVISO] HTML vacio, no se generan formatos derivados.")
-
-                if isinstance(doc, Libro):
-                    print("  [INFO] Generando articulos individuales...")
-                    doc.generar_articulos_individuales(
-                        output_dir="articulos",
-                        abstract_lang=None,
-                        page_size=PAGE_SIZE
-                    )
-
-                if not es_proyecto and (PROJECT_ROOT / "pdfs" / f"{fuente.stem}.pdf").is_file():
-                    if _sha256_archivo(fuente) != hash_fuente:
-                        raise RuntimeError(f"La fuente cambio durante la generacion: {nombre_fuente}")
-                    _marcar_documento_raiz(nombre_fuente, hash_fuente)
+                    if not es_proyecto and (PROJECT_ROOT / "pdfs" / f"{fuente.stem}.pdf").is_file():
+                        if _sha256_archivo(fuente) != hash_fuente:
+                            raise RuntimeError(f"La fuente cambio durante la generacion: {nombre_fuente}")
+                        _marcar_documento_raiz(nombre_fuente, hash_fuente)
 
             except Exception as e:
                 print(f"  [ERROR] {enlace_archivo(PROJECT_ROOT / Path(doc.nombre).with_suffix('.md'))}: {e}")
@@ -4036,27 +4052,58 @@ if __name__ == "__main__":
 
         # Los anexos editoriales y las copias de UNIHOLOG no dependen de que
         # el evaluador formal pueda emitir un certificado.
-        for project_name in proyectos_publicables:
-            proyecto = _proyecto_dir(project_name)
-            if proyecto.name not in {"ES_42", "ES_52"} or not (proyecto / "documentos_proyecto.json").is_file():
-                continue
-            from PckDemuestra.documentos_proyecto import generar_locales, sincronizar_locales
-            informe = generar_locales(proyecto)
-            for documento in informe['documentos']:
-                fuente = proyecto / documento['fuente']
-                html = fuente.with_suffix('.html')
-                for carpeta in (PROJECT_ROOT / 'htmls', PROJECT_ROOT.parent / 'htmls'):
-                    carpeta.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(html, carpeta / html.name)
-            destinos = sincronizar_locales(proyecto, PROJECT_ROOT.parent / 'UNIHOLOG')
-            for destino in destinos:
-                print(f"  Sincronizado: {enlace_archivo(destino)}")
+        for project_name in list(proyectos_publicables):
+            try:
+                proyecto = _proyecto_dir(project_name)
+                if proyecto.name not in {"ES_42", "ES_52"} or not (proyecto / "documentos_proyecto.json").is_file():
+                    continue
+                from PckDemuestra.documentos_proyecto import generar_locales, sincronizar_locales
+                informe = generar_locales(proyecto)
+                for documento in informe['documentos']:
+                    fuente = proyecto / documento['fuente']
+                    html = fuente.with_suffix('.html')
+                    for carpeta in (PROJECT_ROOT / 'htmls', PROJECT_ROOT.parent / 'htmls'):
+                        carpeta.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(html, carpeta / html.name)
+                destinos = sincronizar_locales(proyecto, PROJECT_ROOT.parent / 'UNIHOLOG')
+                for destino in destinos:
+                    print(f"  Sincronizado: {enlace_archivo(destino)}")
+            except Exception as exc:
+                # A project-local editorial failure cannot stop other projects
+                # or publish this project's incomplete/stale dossier.
+                errores_derivados.append((project_name, exc))
+                proyectos_publicables.remove(project_name)
+                print(f"[ERROR editorial {project_name}] {type(exc).__name__}: {exc}. "
+                      "El error queda aislado en este proyecto; se continua con los demas.")
+
+        # Ultima fase editorial, despues de todos los evaluadores y auditorias.
+        from PckDemuestra.informes_editoriales import generar_informes
+        for project_spec in list(proyectos_publicables):
+            nombre = _nombre_proyecto_web(project_spec)
+            try:
+                informes = generar_informes(_proyecto_dir(nombre), nombre)
+                print(f"  {len(informes)} informes PDF y Markdown de audiolectura preparados: {nombre}")
+            except Exception as exc:
+                errores_derivados.append((nombre, exc))
+                proyectos_publicables.remove(project_spec)
+                print(f"[ERROR editorial informes {nombre}] {exc}")
 
         if LOCAL_ONLY:
             print("[OK] Preparacion local terminada; publicacion web omitida.")
             sys.exit(1 if errores_derivados else 0)
 
         ftp = FTPClient()
+
+        # La portada principal usa la misma plantilla y conduce al catalogo.
+        wp_portada = WebPublisher(
+            ftp,
+            local_dir=PROJECT_ROOT / "web-base",
+            remote_dir="/estradad.es/teorias/pdf/DEMUESTRA",
+            extensions={".php"},
+            hash_name="hashes_portada.json",
+            forzado=True,
+        )
+        wp_portada.sync()
 
         # El mismo index.php sirve como listado raiz y como ficha individual.
         wp_projects_index = WebPublisher(
@@ -4072,28 +4119,30 @@ if __name__ == "__main__":
         # ============================================================
         # PDFs
         # ============================================================
-        wp_pdf = WebPublisher(
-            ftp,
-            local_dir="./pdfs",
-            remote_dir="/estradad.es/teorias/pdf/DEMUESTRA",
-            extensions={".pdf"},
-            hash_name="hashes.json",
-            forzado=True
-        )
-        wp_pdf.sync()
+        # Una publicacion aislada no sube documentos raiz ni revisiones ajenas.
+        if not seleccion_aislada:
+            wp_pdf = WebPublisher(
+                ftp,
+                local_dir="./pdfs",
+                remote_dir="/estradad.es/teorias/pdf/DEMUESTRA",
+                extensions={".pdf"},
+                hash_name="hashes.json",
+                forzado=True
+            )
+            wp_pdf.sync()
 
-        # ============================================================
-        # MARKDOWN DEL PROYECTO DEMUESTRA
-        # ============================================================
-        wp_md = WebPublisher(
-            ftp,
-            local_dir="./",
-            remote_dir="/estradad.es/teorias/pdf/DEMUESTRA/md",
-            extensions={".md"},
-            hash_name="hashes_md.json",
-            forzado=True
-        )
-        wp_md.sync()
+            # ============================================================
+            # MARKDOWN DEL PROYECTO DEMUESTRA
+            # ============================================================
+            wp_md = WebPublisher(
+                ftp,
+                local_dir="./",
+                remote_dir="/estradad.es/teorias/pdf/DEMUESTRA/md",
+                extensions={".md"},
+                hash_name="hashes_md.json",
+                forzado=True
+            )
+            wp_md.sync()
 
         for project_spec in proyectos_publicables:
             project_name = _nombre_proyecto_web(project_spec)
@@ -4122,3 +4171,33 @@ if __name__ == "__main__":
               + ", ".join(fallos_traduccion)
               + ". Fallos de la herramienta, no errores cientificos demostrados del MD.")
     print("\n[OK] Proceso completado.")
+
+# AUTORÍA, LICENCIAS Y CONDICIONES DE USO
+#
+# AUTOR: VÍCTOR ESTRADA DÍAZ
+# WEB: https://estradad.es/
+# LICENCIA Y CONDICIONES DEL AUTOR: https://estradad.es/licencia.php
+#
+# Todo tercero que utilice material original del autor debe reconocer expresamente
+# la autoría de Víctor Estrada Díaz, conservar la referencia a su obra y respetar
+# las licencias y condiciones éticas publicadas en la página indicada.
+# El autor considera no autorizado y contrario a sus condiciones todo uso que
+# omita la atribución exigida o incumpla su licencia ética. El acceso al material
+# no elimina estas condiciones ni concede autorización para otros usos.
+#
+# TEXTOS: CC BY-NC-SA 4.0 — atribución, uso no comercial y compartir igual,
+# conforme al texto de la licencia aplicable.
+# CÓDIGO: HL3 — consultar sus condiciones y restricciones éticas en la página
+# de licencia del autor.
+#
+# Queda estrictamente prohibido destinar el material original del autor a la
+# guerra, la dominación, la explotación, la vigilancia masiva, la discriminación
+# o cualquier uso contrario a los derechos humanos, a la dignidad humana o a los
+# principios éticos de su licencia.
+#
+# Conservar la autoría, los avisos y las referencias a las licencias. Este aviso
+# no sustituye el texto completo enlazado ni cambia las licencias de materiales
+# de terceros.
+#
+# Licencia y condiciones completas del autor:
+# https://estradad.es/licencia.php

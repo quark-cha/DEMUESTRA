@@ -1,3 +1,4 @@
+from .logging import detail_print as print
 from pathlib import Path
 import os
 import subprocess

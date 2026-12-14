@@ -140,6 +140,7 @@ class LatexLexer:
         "lim": "LIMIT",
         "sum": "SUM",
         "sqrt": "SQRT",
+        "log": "LOG",
         "infty": "INFINITY",
         "pi": "PI",
         "mathcal": "MODIFIER",
@@ -169,7 +170,7 @@ class LatexLexer:
 
     @classmethod
     def tokenize(cls, source, location=None):
-        text = str(source or "")
+        text = normalize_display_continuations(str(source or ""))
         tokens = []
         index = 0
         while index < len(text):
@@ -211,6 +212,12 @@ class LatexLexer:
                     tokens.append(("IDENT", command, index))
                 else:
                     tokens.append((token, command, index))
+                continue
+            # A definition states an equality; recognition does not prove it.
+            # Keep the source spelling in the token and the original formula.
+            if text.startswith(":=", index):
+                tokens.append(("EQ", ":=", index))
+                index += 2
                 continue
             if char in cls.SIMPLE:
                 tokens.append((cls.SIMPLE[char], char, index))
@@ -348,8 +355,14 @@ class FormalParser:
             precedence = self.PRECEDENCE.get(kind, -1)
             implicit = kind in {
                 "NUMBER", "IDENT", "IDENT_COMMAND", "MATHBB", "MODIFIER", "RE", "OPERATOR", "FRAC",
-                "SQRT", "PI", "INFINITY", "TEXT", "LPAREN", "LBRACE", "LBRACK",
+                "SQRT", "LOG", "PI", "INFINITY", "TEXT", "LPAREN", "LBRACE", "LBRACK",
             }
+            if (implicit and kind == "TEXT" and left.kind == "assertion"
+                    and str(left.value).startswith("description_")):
+                token = self._current()
+                self.index += 1
+                left = Ast("assertion", left.value + "__" + token[1], left.children)
+                continue
             if implicit and kind == "TEXT" and minimum > self.PRECEDENCE["AND"]:
                 break
             if implicit and kind == "TEXT" and minimum <= self.PRECEDENCE["AND"]:
@@ -369,6 +382,26 @@ class FormalParser:
                 self.index += 1
             right_minimum = precedence if kind == "IMPLIES" else precedence + 1
             right = self._expr(right_minimum)
+            if implicit and operator[0] == "MUL" and left.kind == "text":
+                # Text adjoining mathematics is a description with an explicit
+                # parameter, never an arithmetic product or a proved assertion.
+                left = Ast("assertion", "description_" + left.value + "__ARG", (right,))
+                continue
+            if (implicit and operator[0] == "MUL" and left.kind == "assertion"
+                    and str(left.value).startswith("description_")):
+                subject = left.children[0]
+                parameters = subject.children if subject.kind == "tuple" else (subject,)
+                left = Ast("assertion", left.value + "__ARG", (Ast("tuple", None, (*parameters, right)),))
+                continue
+            if operator[0] == "PLUS" and all(
+                    value.kind == "text" or (value.kind == "assertion"
+                    and str(value.value).startswith("description_"))
+                    for value in (left, right)):
+                # Preserve a descriptive combination, without asserting an
+                # arithmetic sum or replacing the source operator by AND.
+                left = Ast("assertion", "description_combination_PLUS",
+                           (Ast("tuple", None, (left, right)),))
+                continue
             comparison = {"EQ", "NE", "LT", "LE", "GT", "GE", "IN", "NOTIN"}
             if operator[0] in comparison and left.kind == "binary" and left.value in comparison:
                 left = Ast("binary", "AND", (
@@ -577,12 +610,38 @@ class FormalParser:
             return Ast("summation", None, (variable, lower, upper, body))
         if token[0] in {"FORALL", "EXISTS"}:
             self.index += 1
-            variable = self._expect("IDENT")[1]
+            variable_node = Ast("identifier", self._expect("IDENT")[1])
+            while self._accept("SUB"):
+                index = self._group() if self._current()[0] == "LBRACE" else self._prefix()
+                variable_node = Ast("subscript", None, (variable_node, index))
+
+            def binder_name(node):
+                if node.kind in {"identifier", "number"}:
+                    return str(node.value)
+                if node.kind == "decorated":
+                    return f"{node.value}_{binder_name(node.children[0])}"
+                if node.kind == "subscript":
+                    return f"{binder_name(node.children[0])}_{binder_name(node.children[1])}"
+                raise FormalSyntaxError(
+                    f"Variable cuantificada no atomica en {self.location or 'formula'}: {self.source.strip()}"
+                )
+
+            variable = binder_name(variable_node)
             domain = None
             if self._accept("IN"):
                 domain = self._expr(51)
-            self._accept("COMMA")
+            if not self._accept("COMMA"):
+                self._accept("COLON")
             body = self._expr(0)
+            def bind_references(node):
+                if node.kind == "subscript":
+                    try:
+                        if binder_name(node) == variable:
+                            return Ast("identifier", variable)
+                    except FormalSyntaxError:
+                        pass
+                return Ast(node.kind, node.value, tuple(bind_references(child) for child in node.children))
+            body = bind_references(body)
             children = (Ast("identifier", variable), body) if domain is None else (
                 Ast("identifier", variable), domain, body
             )
@@ -606,6 +665,11 @@ class FormalParser:
             if derivative is not None:
                 return derivative
             return Ast("binary", "DIV", (numerator, denominator))
+        if token[0] == "LOG":
+            self.index += 1
+            if self._current()[0] in {"COLON", "EQ", "COMMA", "EOF", "RPAREN", "RBRACE"}:
+                return Ast("identifier", "log")
+            return Ast("call", "log", (self._operator_argument(),))
         if token[0] == "SQRT":
             self.index += 1
             return Ast("call", "sqrt", (self._fraction_operand(),))
@@ -810,6 +874,25 @@ class FormalParser:
         if self._current()[0] in {"LPAREN", "LBRACE", "LBRACK"}:
             return self._group()
         return self._postfix(self._prefix())
+
+
+def normalize_display_continuations(source):
+    # A two-line continuation is one relation, not two independent equations.
+    # Preserve unsupported layouts for the normal explicit syntax diagnostic.
+    def continuation(match):
+        body = match.group(1)
+        rows = re.split(r"\\\\(?:\[[^]]*\])?", body)
+        if len(rows) != 2 or r'\begin' in body:
+            return match.group(0)
+        left, right = (re.sub(r'(?<!\\)&', '', row).strip() for row in rows)
+        if not re.match(r'^(?:=|\\iff\b)', right):
+            return match.group(0)
+        if right.startswith('=') and re.search(r'=|\\(?:iff|Rightarrow|implies|le|ge|ne)\b', left):
+            return match.group(0)
+        return left + ' ' + right
+    source = re.sub(r'\\begin\{aligned\}(.*?)\\end\{aligned\}',
+                    continuation, source, flags=re.DOTALL)
+    return source
 
 
 def parse_formula(source, location=None):

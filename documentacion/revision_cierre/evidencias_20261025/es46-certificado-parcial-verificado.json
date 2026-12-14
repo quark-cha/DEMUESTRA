@@ -1,0 +1,16 @@
+{
+  "Fuente": "C:\\Users\\vedq\\Desktop\\desarrollo\\SRC-VED\\DEMUESTRA\\Proyectos\\ES_46_RV6\\ES_46_RV6.lean",
+  "SHA256Bytes": "58b71eee974ef4f52b749798ef54f96dccf172f3d6c7087117e48b44bc403daa",
+  "SHA256TextoLF": "c4cc74bd6265981cf9626cd3f820071e23f3747ad4cb7f5f4285e196edc0f08f",
+  "SHA256Certificado": "c4cc74bd6265981cf9626cd3f820071e23f3747ad4cb7f5f4285e196edc0f08f",
+  "CorrespondenciaTextoNormalizado": true,
+  "NodosCertificados": 22,
+  "NoDeterminados": [
+    "P_VR_rho",
+    "T_RIEMANN",
+    "P_F",
+    "P_W",
+    "P_F2"
+  ],
+  "Nota": "El certificado se corresponde con el texto normalizado; la diferencia de huella de bytes solo se debe a CRLF frente a LF. No se ha repetido la ejecucion Lean."
+}

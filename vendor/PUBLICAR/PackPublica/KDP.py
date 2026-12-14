@@ -1,3 +1,4 @@
+from .logging import detail_print as print
 import os
 import shutil
 import subprocess

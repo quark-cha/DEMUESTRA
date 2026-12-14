@@ -1,155 +1,114 @@
 from pathlib import Path
-import logging
-import sys
-import io
+from .logging import get_logger, note_work
+from .incremental import BuildState, digest
 
-# ---------------------------------------------------------------------
-# Forzar stdout a UTF-8 para que los logs en consola muestren acentos
-# ---------------------------------------------------------------------
-if hasattr(sys.stdout, 'buffer'):
-    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-
-# ---------------------------------------------------------------------
-# Configuración del logger (se ejecuta solo una vez)
-# ---------------------------------------------------------------------
-_logger = None
-
-def _get_logger():
-    global _logger
-    if _logger is not None:
-        return _logger
-
-    # Crear carpeta logs/ si no existe
-    log_dir = Path("logs")
-    log_dir.mkdir(exist_ok=True)
-    log_file = log_dir / "publicacion.log"
-
-    # Configurar logger
-    logger = logging.getLogger("Publicacion")
-    logger.setLevel(logging.INFO)
-
-    # Handler para archivo (ya con UTF-8)
-    fh = logging.FileHandler(log_file, encoding="utf-8")
-    fh.setLevel(logging.INFO)
-
-    # Handler para consola (usa sys.stdout, que ahora es UTF-8)
-    ch = logging.StreamHandler(sys.stdout)
-    ch.setLevel(logging.INFO)
-
-    # Formato con fecha y mensaje
-    formatter = logging.Formatter(
-        "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
-    fh.setFormatter(formatter)
-    ch.setFormatter(formatter)
-
-    logger.addHandler(fh)
-    logger.addHandler(ch)
-
-    _logger = logger
-    logger.info("=" * 50)
-    logger.info("Sistema de publicación inicializado.")
-    logger.info(f"Log guardado en: {log_file.resolve()}")
-    return logger
+_get_logger = get_logger
 
 
-# ---------------------------------------------------------------------
-# Clase base Publicacion
-# ---------------------------------------------------------------------
 class Publicacion:
-    """
-    Clase base para formatos de publicación.
-    Las subclases solo deben definir:
-        - carpeta_salida (str): ej. "htmls"
-        - extension (str): ej. ".html"
-    """
     carpeta_salida = None
     extension = None
 
     def __init__(self, documento=None):
-        self.documento = documento   # Referencia al documento original (opcional)
-        self.origen = None           # Referencia al objeto Md (para obtener el nombre)
-        self.contenido = ""          # Aquí se almacena el contenido (str o bytes)
-        self.logger = _get_logger()  # Logger compartido
-        
-    
+        self.documento = documento
+        self.origen = None
+        self.contenido = ''
+        self.logger = get_logger()
+        self.reutilizado = False
+        self._build_state = None
+        md_source = getattr(documento, 'md', None)
+        self._source_sha256 = digest(Path(md_source).read_bytes()) if md_source and Path(md_source).is_file() else None
+
+    def _destination(self, fichero=None):
+        if fichero is not None:
+            return Path(fichero)
+        if getattr(self, '_default_destination', None) is not None:
+            return Path(self._default_destination)
+        if self.carpeta_salida is None or self.extension is None:
+            raise NotImplementedError(f'{type(self).__name__} debe definir carpeta_salida y extension')
+        source = getattr(self.documento, 'md', None) or getattr(self.origen, 'fichero', None)
+        return Path(self.carpeta_salida) / ((Path(source).stem if source else 'documento') + self.extension)
+
+    def _cache(self):
+        source = getattr(self.documento, 'md', None) or getattr(self.origen, 'fichero', None)
+        if source is None or not Path(source).is_file():
+            return None, None
+        if self._build_state is None:
+            self._build_state = BuildState(source, primary_only=getattr(self.documento, 'primary_md_only', False))
+        options = dict(getattr(self, '_cache_options', {}))
+        if getattr(self.origen, '_texto_override', False):
+            options['override'] = digest(self.origen.texto.encode('utf-8'))
+        if hasattr(self, 'page_size'):
+            options['page_size'] = self.page_size
+        if type(self).__name__ in ('Pdf', 'Docx'):
+            value = self.contenido or ''
+            options['html'] = digest(value.encode('utf-8') if isinstance(value, str) else value)
+        if getattr(self, 'docx_path', None) is not None:
+            options['docx'] = digest(Path(self.docx_path).read_bytes())
+        return self._build_state, self._build_state.signature(type(self).__name__, options)
+
+    def _forced(self):
+        # Los derivados formales se reconstruyen siempre desde el MD por PUBLICAR.
+        return self.extension in {'.json', '.lean', '.pl', '.prolog'} or bool(
+            getattr(self, 'forzado', False) or getattr(self.origen, 'forzado', False))
+
+    def _cached_content(self):
+        state, signature = self._cache()
+        target = self._destination()
+        if state is not None and state.current(target, signature, self._forced()):
+            self.reutilizado = True
+            self.logger.info('Sin cambios, se reutiliza %s', target.resolve())
+            return target.read_text(encoding='utf-8')
+        return None
 
     def save(self, fichero=None):
-        """
-        Guarda el contenido en disco.
-        - Si no se da fichero: usa carpeta_salida + nombre_base + extension.
-        - Si se da fichero: usa esa ruta (crea carpetas automáticamente).
-        """
-        self.logger.info(f"Iniciando guardado de {self.__class__.__name__}")
-
-        # Validar que la subclase tenga configurado su destino
-        if self.carpeta_salida is None:
-            raise NotImplementedError(
-                f"{self.__class__.__name__} debe definir 'carpeta_salida'"
-            )
-        if self.extension is None:
-            raise NotImplementedError(
-                f"{self.__class__.__name__} debe definir 'extension'"
-            )
-
-        # Determinar la ruta final
-        if fichero is None:
-            # Obtener el nombre base del archivo
-            base = "documento"
-            if self.documento and hasattr(self.documento, 'md'):
-                base = self.documento.md.stem
-            elif self.origen and hasattr(self.origen, 'fichero'):
-                base = self.origen.fichero.stem
+        if self.extension in {'.json', '.lean', '.pl', '.prolog'}:
+            from .seleccion_md import exigir_fuente_demostracion
+            source = getattr(self.documento, 'md', None) or getattr(self.origen, 'fichero', None)
+            if source is None:
+                raise ValueError('La generación formal requiere una fuente Markdown con cabecera válida.')
+            exigir_fuente_demostracion(source)
+            if self._source_sha256 is not None and digest(Path(source).read_bytes()) != self._source_sha256:
+                raise RuntimeError('El MD cambio durante la traduccion; regenerar mediante PUBLICAR.')
+        target = self._destination(fichero)
+        state, signature = self._cache()
+        same_content = True
+        if not self._forced() and not callable(getattr(self, '_escribir', None)) and target.is_file():
+            content = self.contenido or getattr(self, 'cuerpo', '')
+            if isinstance(content, str):
+                same_content = content == target.read_text(encoding='utf-8')
             else:
-                self.logger.warning("No se pudo determinar el nombre base. Usando 'documento'.")
-
-            carpeta = Path(self.carpeta_salida)
-            carpeta.mkdir(exist_ok=True)
-            fichero = carpeta / f"{base}{self.extension}"
-            self.logger.info(f"Ruta generada automáticamente: {fichero}")
-        else:
-            fichero = Path(fichero)
-            fichero.parent.mkdir(parents=True, exist_ok=True)
-            self.logger.info(f"Ruta especificada por el usuario: {fichero}")
-
-        # Si la subclase tiene un método _escribir, lo usamos para generar el archivo
-        if hasattr(self, '_escribir') and callable(self._escribir):
-            self._escribir(fichero)
-            self.logger.info(f"Guardado con _escribir: {fichero.resolve()}")
-            return fichero
-
-        # Determinar qué contenido escribir
-        contenido_a_escribir = self.contenido
-
-        # Fallback: si 'contenido' está vacío, probar con 'cuerpo' (compatibilidad)
-        if not contenido_a_escribir and hasattr(self, 'cuerpo') and self.cuerpo:
-            contenido_a_escribir = self.cuerpo
-            self.logger.warning(
-                "Usando 'cuerpo' como contenido. "
-                "Se recomienda asignar a 'contenido' en lugar de 'cuerpo'."
-            )
-
-        # Escribir según el tipo de dato
-        if isinstance(contenido_a_escribir, str):
-            fichero.write_text(contenido_a_escribir, encoding="utf-8")
-            self.logger.info(f"Escrito como texto: {len(contenido_a_escribir)} caracteres")
-        elif isinstance(contenido_a_escribir, bytes):
-            fichero.write_bytes(contenido_a_escribir)
-            self.logger.info(f"Escrito como binario: {len(contenido_a_escribir)} bytes")
-        else:
-            error = (
-                f"Tipo de contenido no soportado: {type(contenido_a_escribir).__name__}. "
-                "Debe ser str o bytes."
-            )
-            self.logger.error(error)
-            raise TypeError(error)
-
-        self.logger.info(f"Guardado completado: {fichero.resolve()}")
-        return fichero
+                same_content = isinstance(content, bytes) and content == target.read_bytes()
+        if same_content and state is not None and state.current(target, signature, self._forced()):
+            self.reutilizado = True
+            self.logger.info('Trabajo ya hecho, se omite %s', target.resolve())
+            return target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if callable(getattr(self, '_escribir', None)):
+                self._escribir(target)
+            else:
+                content = self.contenido
+                if not content and getattr(self, 'cuerpo', None):
+                    content = self.cuerpo
+                if isinstance(content, str):
+                    target.write_text(content, encoding='utf-8')
+                elif isinstance(content, bytes):
+                    target.write_bytes(content)
+                else:
+                    raise TypeError(f'Tipo de contenido no soportado: {type(content).__name__}')
+            if state is not None:
+                state.remember(target, signature)
+            if self.extension in {'.json', '.lean', '.pl', '.prolog'}:
+                from .procedencia_formal import registrar_derivado
+                registrar_derivado(source, target, expected_source_sha256=self._source_sha256)
+        except Exception:
+            self.logger.exception('Error generando %s', target.resolve())
+            raise
+        self.reutilizado = False
+        note_work()
+        self.logger.info('Generado %s', target.resolve())
+        return target
 
     def __str__(self):
-        return str(self.contenido) if self.contenido else ""
-
-    
-
+        return str(self.contenido) if self.contenido else ''

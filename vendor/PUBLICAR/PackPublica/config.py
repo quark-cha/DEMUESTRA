@@ -1,3 +1,4 @@
+from .logging import detail_print as print
 import os
 
 def get_zenodo_token(sandbox=False):

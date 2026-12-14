@@ -1,4 +1,101 @@
 <?php
+// La entrada raiz conduce al catalogo comun, sin mantener otra plantilla.
+if (is_dir(__DIR__ . '/proyectos') && is_file(__DIR__ . '/proyectos/index.php')) {
+    $query = preg_replace('/[\r\n]/', '', (string)($_SERVER['QUERY_STRING'] ?? ''));
+    header('Location: proyectos/' . ($query !== '' ? '?' . $query : ''), true, 302);
+    exit;
+}
+
+
+// BEGIN PROJECT_SUBDIRECTORIES: bloque autonomo para plantillas web-base.
+function project_directory_escape($value) {
+    return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+function project_directory_language() {
+    $language = $_GET['idioma'] ?? substr($_SERVER['HTTP_ACCEPT_LANGUAGE'] ?? 'es', 0, 2);
+    return is_string($language) && preg_match('/^[a-z]{2}$/i', $language) ? strtolower($language) : 'es';
+}
+function project_directory_label($key, $language) {
+    $labels = [
+        'directories' => ['es'=>'Subdirectorios', 'en'=>'Subdirectories', 'fr'=>'Sous-répertoires', 'it'=>'Sottocartelle'],
+        'back' => ['es'=>'Volver al catálogo', 'en'=>'Back to catalog', 'fr'=>'Retour au catalogue', 'it'=>'Torna al catalogo'],
+        'files' => ['es'=>'Archivos', 'en'=>'Files', 'fr'=>'Fichiers', 'it'=>'File'],
+        'empty' => ['es'=>'No hay archivos en este directorio.', 'en'=>'There are no files in this directory.', 'fr'=>'Aucun fichier dans ce répertoire.', 'it'=>'Questa cartella non contiene file.'],
+    ];
+    return $labels[$key][$language] ?? $labels[$key]['en'];
+}
+function project_directory_path($base, $relative) {
+    if (!is_string($relative) || $relative === '' || preg_match('/[\\\\\x00-\x1f]/', $relative)) return null;
+    foreach (explode('/', $relative) as $part) {
+        if ($part === '' || $part[0] === '.' || in_array($part, ['web-base', '__pycache__'], true)) return null;
+    }
+    $root = realpath($base);
+    $candidate = realpath($base . DIRECTORY_SEPARATOR . $relative);
+    if (!$root || !$candidate || !is_dir($candidate) || is_link($base . DIRECTORY_SEPARATOR . $relative)) return null;
+    return strpos($candidate, rtrim($root, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR) === 0 ? $candidate : null;
+}
+function project_directory_names($base, $relative = '') {
+    $path = $relative === '' ? $base : project_directory_path($base, $relative);
+    if (!$path) return [];
+    $entries = @scandir($path);
+    if ($entries === false) return [];
+    $names = [];
+    foreach ($entries as $name) {
+        if ($name === '' || $name[0] === '.' || in_array($name, ['web-base', '__pycache__'], true)) continue;
+        $child = $relative === '' ? $name : $relative . '/' . $name;
+        if (project_directory_path($base, $child)) $names[] = $name;
+    }
+    usort($names, 'strnatcasecmp');
+    return $names;
+}
+function project_directory_url($base, $relative, $language) {
+    $path = project_directory_path($base, $relative);
+    $encoded = implode('/', array_map('rawurlencode', explode('/', $relative)));
+    if ($path && (is_file($path . '/index.php') || is_file($path . '/index.html'))) {
+        return $encoded . '/?idioma=' . rawurlencode($language);
+    }
+    return '?carpeta=' . rawurlencode($relative) . '&idioma=' . rawurlencode($language);
+}
+function project_subdirectories_nav($base, $language, $relative = '') {
+    $names = project_directory_names($base, $relative);
+    if (!$names) return;
+    echo '<nav class="project-subdirectories" aria-label="' . project_directory_escape(project_directory_label('directories', $language)) . '" style="margin:16px 0 22px;padding:14px;border:1px solid #d9e1e8;border-radius:8px;background:#f7f9fb">';
+    echo '<strong style="display:block;margin-bottom:10px">' . project_directory_escape(project_directory_label('directories', $language)) . '</strong><div style="display:flex;gap:8px;flex-wrap:wrap">';
+    foreach ($names as $name) {
+        $child = $relative === '' ? $name : $relative . '/' . $name;
+        echo '<a style="display:inline-flex;align-items:center;padding:8px 12px;border:1px solid #b9d0db;border-radius:6px;color:#0f6674;background:#fff;text-decoration:none" href="' . project_directory_escape(project_directory_url($base, $child, $language)) . '">&#128193; ' . project_directory_escape($name) . '/</a>';
+    }
+    echo '</div></nav>';
+}
+function project_directory_browser($base) {
+    $relative = $_GET['carpeta'];
+    $path = project_directory_path($base, $relative);
+    $entries = $path ? @scandir($path) : false;
+    if ($entries === false) {
+        http_response_code(404);
+        exit('Directorio no disponible');
+    }
+    $language = project_directory_language();
+    $title = basename($base) . ' / ' . $relative . '/';
+    echo '<!doctype html><html lang="' . project_directory_escape($language) . '"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>' . project_directory_escape($title) . '</title></head><body style="font-family:Arial,sans-serif;color:#17202a;margin:0"><main style="max-width:1100px;margin:auto;padding:28px 16px">';
+    echo '<a href="?idioma=' . project_directory_escape($language) . '">' . project_directory_escape(project_directory_label('back', $language)) . '</a><h1>' . project_directory_escape($title) . '</h1>';
+    project_subdirectories_nav($base, $language, $relative);
+    echo '<h2>' . project_directory_escape(project_directory_label('files', $language)) . '</h2><ul style="padding-left:24px;line-height:2">';
+    $count = 0;
+    foreach ($entries as $name) {
+        if ($name === '' || $name[0] === '.' || !is_file($path . '/' . $name) || is_link($path . '/' . $name)) continue;
+        $href = implode('/', array_map('rawurlencode', explode('/', $relative . '/' . $name)));
+        echo '<li><a href="' . project_directory_escape($href) . '">' . project_directory_escape($name) . '</a> <small>(' . (int)filesize($path . '/' . $name) . ' bytes)</small></li>';
+        $count++;
+    }
+    echo '</ul>';
+    if (!$count) echo '<p>' . project_directory_escape(project_directory_label('empty', $language)) . '</p>';
+    echo '</main></body></html>';
+    exit;
+}
+if (isset($_GET['carpeta'])) project_directory_browser(__DIR__);
+// END PROJECT_SUBDIRECTORIES
+
 // Plantilla unica: funciona como indice en /proyectos/ y como ficha al copiarse
 // dentro de /proyectos/NOMBRE/. Se mantiene en DEMUESTRA/web-base/index.php.
 $dir = __DIR__;
@@ -106,6 +203,16 @@ function text_viewer_url($prefix, $file) {
     $index = $prefix === '' ? 'index.php' : rtrim($prefix, '/') . '/index.php';
     return $index . '?view=' . rawurlencode($file);
 }
+function report_pdf_url($directory, $prefix, $stem) {
+    $name = $stem . '.pdf';
+    $path = $directory . DIRECTORY_SEPARATOR . $name;
+    return is_file($path) ? $prefix . $name . '?v=' . hash_file('sha256', $path) : null;
+}
+function report_reader_url($pdf) {
+    $relative = (string)parse_url($pdf, PHP_URL_PATH);
+    $base = rtrim(str_replace('\\', '/', dirname($_SERVER['SCRIPT_NAME'] ?? '')), '/');
+    return '/ver_trabajo.php?trabajo=' . rawurlencode($base . '/' . $relative) . '&idioma=es';
+}
 function status_class($category) {
     $classes = [
         'certified' => 'status-certified',
@@ -132,7 +239,7 @@ if (isset($_GET['view'])) {
     $extension = strtolower(pathinfo($requested, PATHINFO_EXTENSION));
     $validName = basename($requested) === $requested
         && preg_match('/\A[A-Za-z0-9_.-]+\z/', $requested)
-        && in_array($extension, ['log', 'lean', 'pl'], true);
+        && in_array($extension, ['log', 'lean', 'pl', 'md', 'txt'], true);
     $candidate = $validName ? local_material($dir, $requested) : null;
     $validPath = $candidate !== null && realpath(dirname($candidate)) === realpath($dir);
     foreach (additional_attachments($dir, '') as $attachment) {
@@ -330,22 +437,29 @@ function project_info($directory, $base, $urlPrefix = '') {
         'additional_attachments' => additional_attachments($directory, $prefix),
         'url' => $urlPrefix === '' ? './' : $urlPrefix . '/',
         'title' => $data['title'] ?? $base,
+        'scientific_review_notice' => $data['scientific_review_notice'] ?? $leanEval['scientific_review_notice'] ?? null,
         'subtitle' => $data['subtitle'] ?? null,
         'revision' => $data['revision'] ?? null,
         'image' => first_file($directory, [$base . '.jpg', $base . '.jpeg', $base . '.png', $base . '.webp']),
         'pdf' => file_if_exists($directory, $base . '.pdf') ? $prefix . $base . '.pdf?v=' . hash_file('sha256', $directory . DIRECTORY_SEPARATOR . $base . '.pdf') : null,
-        'md' => file_if_exists($directory, $base . '.md') ? $prefix . $base . '.md?v=' . hash_file('sha256', $sourcePath) : null,
+        'md' => file_if_exists($directory, $base . '.md') ? text_viewer_url($urlPrefix, $base . '.md') . '&v=' . hash_file('sha256', $sourcePath) : null,
         'json' => $prefix . $jsonName,
         'json_version' => filemtime($directory . DIRECTORY_SEPARATOR . $jsonName) ?: null,
         'lean_source' => file_if_exists($directory, $base . '.lean') ? text_viewer_url($urlPrefix, $base . '.lean') : null,
-        'lean_md' => file_if_exists($directory, 'LEAN_' . $base . '.md') ? $prefix . 'LEAN_' . $base . '.md' : null,
+        'lean_md' => report_pdf_url($directory, $prefix, 'LEAN_' . $base),
         'lean_json' => file_if_exists($directory, $leanEvalName) ? $prefix . $leanEvalName : null,
         'lean_json_version' => is_file($directory . DIRECTORY_SEPARATOR . $leanEvalName) ? filemtime($directory . DIRECTORY_SEPARATOR . $leanEvalName) : null,
         'lean_log' => file_if_exists($directory, 'LEAN_' . $base . '.log') ? text_viewer_url($urlPrefix, 'LEAN_' . $base . '.log') : null,
         'lean_verdict' => $leanEval['verdict'] ?? null,
         'lean_passed' => array_key_exists('passed', $leanEval) ? (bool) $leanEval['passed'] : null,
+        'lean_compiled' => array_key_exists('compiled', $leanEval) ? (bool) $leanEval['compiled'] : null,
+        'lean_goal' => $leanEval['result_json_node'] ?? '',
+        'lean_pending_details' => is_array($leanEval['pending_proof_details'] ?? null) ? $leanEval['pending_proof_details'] : [],
+        'prolog_goal' => $prologEval['goal'] ?? '',
+        'prolog_direct_goal' => $prologDirect['goal'] ?? '', 
+        'lean_pending_nodes' => array_values(array_unique(array_filter(array_column(is_array($leanEval['pending_proof_details'] ?? null) ? $leanEval['pending_proof_details'] : [], 'node'), 'is_string'))),
         'prolog_source' => !$prologFromJson && file_if_exists($directory, $base . '.pl') ? text_viewer_url($urlPrefix, $base . '.pl') : null,
-        'prolog_md' => file_if_exists($directory, $prologReportBase . '.md') ? $prefix . $prologReportBase . '.md' : null,
+        'prolog_md' => report_pdf_url($directory, $prefix, $prologReportBase),
         'prolog_json' => file_if_exists($directory, $prologEvalName) ? $prefix . $prologEvalName : null,
         'prolog_json_version' => is_file($directory . DIRECTORY_SEPARATOR . $prologEvalName) ? filemtime($directory . DIRECTORY_SEPARATOR . $prologEvalName) : null,
         'prolog_log' => file_if_exists($directory, $prologReportBase . '.log') ? text_viewer_url($urlPrefix, $prologReportBase . '.log') : null,
@@ -354,7 +468,7 @@ function project_info($directory, $base, $urlPrefix = '') {
         'prolog_passed' => $prologEval['passed'] ?? null,
         'prolog_scope' => $prologEval['scope'] ?? '',
         'prolog_direct_scope' => $prologDirect['scope'] ?? '',
-        'prolog_direct_md' => file_if_exists($directory, 'PROLOG_MD_DIRECTO_' . $base . '.md') ? $prefix . 'PROLOG_MD_DIRECTO_' . $base . '.md' : null,
+        'prolog_direct_md' => report_pdf_url($directory, $prefix, 'PROLOG_MD_DIRECTO_' . $base),
         'prolog_direct_json' => file_if_exists($directory, $prologDirectName) ? $prefix . $prologDirectName : null,
         'prolog_direct_json_version' => is_file($directory . DIRECTORY_SEPARATOR . $prologDirectName) ? filemtime($directory . DIRECTORY_SEPARATOR . $prologDirectName) : null,
         'prolog_direct_log' => file_if_exists($directory, 'PROLOG_MD_DIRECTO_' . $base . '.log') ? text_viewer_url($urlPrefix, 'PROLOG_MD_DIRECTO_' . $base . '.log') : null,
@@ -365,18 +479,18 @@ function project_info($directory, $base, $urlPrefix = '') {
         'translation_problems' => translation_problems($translation['detail'] ?? ''),
         'prolog_direct_refuted' => array_key_exists('refuted', $prologDirect) ? (bool) $prologDirect['refuted'] : null,
         'open_obligations' => is_array($prologDirect['open_obligations'] ?? null) ? $prologDirect['open_obligations'] : [],
-        'audit_md' => file_if_exists($directory, 'AUDITORIA_' . $base . '.md') ? $prefix . 'AUDITORIA_' . $base . '.md' : null,
+        'audit_md' => report_pdf_url($directory, $prefix, 'AUDITORIA_' . $base),
         'audit_json' => file_if_exists($directory, $auditName) ? $prefix . $auditName : null,
         'audit_json_version' => is_file($directory . DIRECTORY_SEPARATOR . $auditName) ? filemtime($directory . DIRECTORY_SEPARATOR . $auditName) : null,
         'audit_log' => file_if_exists($directory, 'AUDITORIA_' . $base . '.log') ? text_viewer_url($urlPrefix, 'AUDITORIA_' . $base . '.log') : null,
         'audit_verdict' => $audit['verdict'] ?? null,
         'numeric_json' => file_if_exists($directory, $numericName) ? $prefix . $numericName : null,
-        'numeric_md' => file_if_exists($directory, 'NUMERICO_' . $base . '.md') ? $prefix . 'NUMERICO_' . $base . '.md' : null,
+        'numeric_md' => report_pdf_url($directory, $prefix, 'NUMERICO_' . $base),
         'numeric_evidence' => file_if_exists($directory, $numericEvidenceName) ? $prefix . $numericEvidenceName : null,
         'numeric_status' => $numericCurrent ? ($numeric['status'] ?? 'SIN EVALUAR') : 'EVIDENCIA HISTORICA O NO VERIFICADA',
         'numeric_scope' => $numeric['scope'] ?? '',
         'temporal_json' => file_if_exists($directory, $temporalName) ? $prefix . $temporalName : null,
-        'temporal_md' => file_if_exists($directory, 'TEMPORAL_' . $base . '.md') ? $prefix . 'TEMPORAL_' . $base . '.md' : null,
+        'temporal_md' => report_pdf_url($directory, $prefix, 'TEMPORAL_' . $base),
         'temporal_status' => $temporalCurrent ? ($temporal['status'] ?? 'SIN EVALUAR') : 'EVIDENCIA HISTORICA O NO VERIFICADA',
         'temporal_scope' => $temporal['scope'] ?? '',
         'classifications' => $classifications,
@@ -394,6 +508,43 @@ function project_info($directory, $base, $urlPrefix = '') {
         'rollback_available' => ($traffic['rollback_available'] ?? false) === true,
         'publication_status' => str_replace('_', ' ', $data['publication_status'] ?? (($leanEval['passed'] ?? false) ? 'CERTIFICADO' : 'NO CERTIFICADO')),
     ];
+}
+
+// Presentación breve; conserva los estados originales de los evaluadores.
+function classification_label($state) {
+    $labels = [
+        'CERTIFICACION_GLOBAL_PENDIENTE' => 'Global pendiente',
+        'CERTIFICADO_PARCIAL' => 'Parcial',
+        'CERTIFICADO_ESTRUCTURAL' => 'Estructural',
+        'ALCANZABLE_EN_GRAFO_DECLARADO' => 'Alcanzable',
+    ];
+    if (isset($labels[$state])) return $labels[$state];
+    if (preg_match('/^Certificados estructurales ([0-9]+\/[0-9]+) — TEOREMA DERIVADO DESDE PREMISAS DECLARADAS$/u', $state, $counts)) return 'Desde premisas (' . $counts[1] . ')';
+    // Los estados nuevos mantienen su significado sin mostrar códigos pegados.
+    return str_replace('_', ' ', $state);
+}
+
+// Editorial summaries preserve the scope of each independent evaluator.
+function classification_detail($classification, $project) {
+    $evaluator = $classification['evaluator'] ?? '';
+    $state = $classification['state'] ?? '';
+    $category = $classification['category'] ?? '';
+    if ($evaluator === 'Lean' && $state === 'CERTIFICACION_GLOBAL_PENDIENTE'
+            && ($project['lean_compiled'] ?? null) === true) {
+        return ($project['lean_goal'] ?? '') !== '' ? 'Objetivo: ' . $project['lean_goal'] . '.' : 'Derivaciones detalladas debajo.';
+    }
+    if ($evaluator === 'Prolog estructural' && $state === 'CERTIFICADO_ESTRUCTURAL') {
+        return 'Árbol de dependencias cerrado y cobertura de fórmulas comprobada.';
+    }
+    if ($state === 'ALCANZABLE_EN_GRAFO_DECLARADO' && in_array($category, ['passed', 'certified'], true)) {
+        $goal = $project['prolog_goal'] ?? '';
+        return ($goal !== '' ? 'Objetivo: ' . $goal . '. ' : '') . 'Alcance: recorrido del grafo de dependencias declarado en el JSON inicial.';
+    }
+    if ($evaluator === 'Prolog directo del MD' && in_array($category, ['passed', 'certified'], true)) {
+        $goal = $project['prolog_direct_goal'] ?? '';
+        return ($goal !== '' ? 'Objetivo: ' . $goal . '. ' : '') . 'Derivación comprobada desde las premisas y reglas declaradas en el MD.';
+    }
+    return $classification['detail'] ?? '';
 }
 
 $currentProject = project_info($dir, $directoryName);
@@ -422,11 +573,16 @@ if ($isProjectPage) {
 .actions{justify-content:flex-start;align-items:flex-start}.group-heading{flex:0 0 100%;margin:0 0 3px;font-size:14px;line-height:1.3}.project-page .primary-actions{grid-column:2}.analysis-links{justify-content:flex-start}.analysis-links a{flex:0 0 auto}@media(max-width:720px){.project-page .primary-actions{grid-column:1}}
 .material-row{grid-template-columns:minmax(0,1fr) auto;border-left:0;background:transparent}.material-name{color:var(--accent);font-size:13px;font-weight:600;overflow-wrap:anywhere;text-decoration:none}.material-name:hover{text-decoration:underline}.materials-summary{padding:0 18px 18px;font-size:13px}.analysis-label{min-width:0}@media(max-width:720px){.material-row{grid-template-columns:minmax(0,1fr)}}
 .project-page article.without-image{display:block}
+/* Un encabezado flexible y la explicación debajo evitan solapamientos. */
+.status-list{min-width:0}.status-row{display:block;min-width:0}.status-heading{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px;min-width:0}.status-heading strong{min-width:0;overflow-wrap:anywhere;line-height:1.4}.status-row .status-label{font-weight:600;line-height:1.4}.status-row .status-detail{margin:5px 0 0;font-size:13px;line-height:1.5;color:#3f4c52;overflow-wrap:anywhere}
+.compilation-status{padding:10px 12px;margin:0 0 14px;border-left:5px solid var(--gray);overflow-wrap:anywhere}.compilation-status strong{display:block;font-size:15px}.compilation-status span{display:block;margin-top:4px;font-size:13px}.compilation-status.status-certified{border-left-color:var(--green)}.compilation-status.status-tool-error{border-left-color:var(--blue)}
+.pending-work ul{margin:9px 0 0;padding-left:20px}.pending-work li{margin:7px 0;line-height:1.5;font-size:13px;overflow-wrap:anywhere}.pending-work li strong{display:inline;margin:0}.pending-work .muted{display:block}
 </style></head>
 <body class="<?= $isProjectPage ? 'project-page' : 'projects-page' ?>">
 <a class="skip-link" href="#main-content">Saltar al contenido principal</a>
 <header><div class="wrap top"><h1>DEMUESTRA</h1><span class="muted"><?= $isProjectPage ? h($currentProject['base']) : count($projects) . ' proyecto' . (count($projects) === 1 ? '' : 's') ?></span></div></header>
 <main id="main-content" class="wrap" tabindex="-1">
+<?php project_subdirectories_nav(__DIR__, project_directory_language()); ?>
 <?php if ($isProjectPage): ?><a class="back" href="../">← Todos los proyectos</a><?php endif; ?>
 <?php if (!$projects): ?><div class="empty">No hay proyectos publicados todavía.</div><?php else: ?>
 <section class="grid" aria-label="Proyectos DEMUESTRA">
@@ -444,7 +600,7 @@ $directCategory = $classificationByEvaluator['Prolog directo del MD']['category'
 ?>
 <article class="<?= $project['image'] ? 'with-image' : 'without-image' ?>">
 <?php if ($project['image']): ?><div class="image"><img src="<?= h(($isProjectPage ? '' : rawurlencode($project['base']) . '/') . $project['image']) ?>" alt="<?= h($project['title']) ?>"></div><?php endif; ?>
-<div class="body"><div class="meta"><strong><?= h($project['base']) ?></strong><?php if ($project['revision']): ?><span>rev. <?= h($project['revision']) ?></span><?php endif; ?><span class="badge <?= $project['coverage']['certified'] > 0 ? 'status-certified' : 'status-inconclusive' ?>"><?= h($project['coverage']['label']) ?></span><span class="badge status-inconclusive">Refutaciones: <?= h($project['coverage']['refutations']) ?></span></div><h2><?= h($project['title']) ?></h2><?php if ($project['subtitle']): ?><p><?= h($project['subtitle']) ?></p><?php endif; ?><p>Última evaluación: resultados de las vías independientes. Los recuentos corresponden al alcance indicado en cada informe.</p><?php if ($project['coverage']['tool_pending']): ?><p><?= h($project['coverage']['tool_pending']) ?> pendientes por limitaciones documentadas de traducción o evaluación de la herramienta; no son refutaciones del MD.</p><?php endif; ?><?php if ($project['coverage']['undetermined']): ?><p><?= h($project['coverage']['undetermined']) ?> pendientes de evaluación concluyente. Un resultado no determinado no declara que el documento esté mal.</p><?php endif; ?></div>
+<div class="body"><p class="compilation-status <?= $project['lean_compiled'] === true ? 'status-certified' : ($project['lean_compiled'] === false ? 'status-tool-error' : 'status-inconclusive') ?>"><strong>Lean: <?= $project['lean_compiled'] === true ? 'COMPILA CORRECTAMENTE' : ($project['lean_compiled'] === false ? 'NO COMPILA CORRECTAMENTE' : 'COMPILACIÓN SIN EVALUAR') ?></strong><span>Resultado de la compilación. La demostración se informa por separado.</span></p><div class="meta"><strong><?= h($project['base']) ?></strong><?php if ($project['revision']): ?><span>rev. <?= h($project['revision']) ?></span><?php endif; ?><span class="badge <?= $project['coverage']['certified'] > 0 ? 'status-certified' : 'status-inconclusive' ?>"><?= h($project['coverage']['label']) ?></span><span class="badge status-inconclusive">Refutaciones: <?= h($project['coverage']['refutations']) ?></span></div><h2><?= h($project['title']) ?></h2><?php if ($project['subtitle']): ?><p><?= h($project['subtitle']) ?></p><?php endif; ?><p>Última evaluación: resultados de las vías independientes. Los recuentos corresponden al alcance indicado en cada informe.</p><?php if ($project['coverage']['tool_pending']): ?><p><?= h($project['coverage']['tool_pending']) ?> pendientes por limitaciones documentadas de traducción o evaluación de la herramienta; no son refutaciones del MD.</p><?php endif; ?><?php if ($project['lean_pending_nodes']): ?><p>Derivaciones Lean pendientes (<?= h(count($project['lean_pending_nodes'])) ?>): <?= h(implode(', ', $project['lean_pending_nodes'])) ?>.</p><?php elseif ($project['coverage']['undetermined']): ?><p><?= h($project['coverage']['undetermined']) ?> nodos con evaluación pendiente; detalle en los informes.</p><?php endif; ?></div>
 <?php if ($isProjectPage && $project['classifications']): ?>
 <section class="assessment" aria-label="Clasificación de la evaluación">
 <div class="traffic <?= h(traffic_class($project['traffic_color'])) ?>"><span class="traffic-light" aria-hidden="true"></span><div><strong>Comparación: <?= h(str_replace('_', ' ', $project['traffic_state'])) ?></strong><?php foreach ($project['traffic_regressions'] as $reason): ?><p><?= h($reason) ?></p><?php endforeach; ?><?php foreach ($project['traffic_improvements'] as $reason): ?><p><?= h($reason) ?></p><?php endforeach; ?><?php if (!$project['traffic_regressions'] && !$project['traffic_improvements']): ?><p>No hay un cambio probatorio relevante respecto de la evaluación anterior.</p><?php endif; ?><?php if ($project['rollback_available']): ?><p><strong>Marcha atrás habilitada:</strong> la evaluación anterior permanece íntegra en <code>anterior</code>.</p><?php endif; ?></div></div>
@@ -457,11 +613,25 @@ $directCategory = $classificationByEvaluator['Prolog directo del MD']['category'
 <?php endif; ?>
 <div class="status-list">
 <?php foreach ($project['classifications'] as $classification): if (!is_array($classification)) continue; ?>
-<div class="status-row <?= h(status_class($classification['category'] ?? 'inconclusive')) ?>"><strong><?= h(($classification['evaluator'] ?? 'Evaluador') . ': ' . ($classification['state'] ?? 'SIN DETERMINAR')) ?></strong><span><?= h($classification['detail'] ?? '') ?></span></div>
+<div class="status-row <?= h(status_class($classification['category'] ?? 'inconclusive')) ?>">
+<div class="status-heading"><strong><?= h($classification['evaluator'] ?? 'Evaluador') ?></strong><?php $shortLabel = classification_label($classification['state'] ?? 'SIN DETERMINAR'); if (($classification['state'] ?? '') === 'CERTIFICACION_GLOBAL_PENDIENTE' && count($project['lean_pending_nodes']) > 0) $shortLabel = count($project['lean_pending_nodes']) . ' nodos pendientes'; if (stripos($classification['evaluator'] ?? '', $shortLabel) === false): ?><span class="status-label"><?= h($shortLabel) ?></span><?php endif; ?></div>
+<p class="status-detail"><?= h(classification_detail($classification, $project)) ?></p>
+</div>
 <?php endforeach; ?>
 </div>
-<?php if ($project['recommendation']): ?>
-<div class="recommendation"><strong>Mejor siguiente paso</strong><p><?= h($project['recommendation']['primary_action'] ?? '') ?></p><?php if (!empty($project['recommendation']['expected_impact'])): ?><p><?= h($project['recommendation']['expected_impact']) ?></p><?php endif; ?></div>
+<?php if ($project['lean_pending_details'] && $project['lean_compiled'] === true): ?>
+<div class="recommendation pending-work"><strong>Derivaciones por completar</strong>
+<p>Revisar el enlace entre el MD y la derivación Lean de cada nodo:</p>
+<ul>
+<?php foreach ($project['lean_pending_details'] as $pending): if (!is_array($pending) || !isset($pending['node'])) continue;
+    $remaining = is_array($pending['pending_parts'] ?? null) ? count($pending['pending_parts']) : 0;
+    $partial = is_array($pending['partial_theorems'] ?? null) ? count($pending['partial_theorems']) : 0;
+?>
+<li><strong><?= h($pending['node']) ?></strong>: <?= $remaining > 0 ? h($remaining) . ($remaining === 1 ? ' parte pendiente' : ' partes pendientes') : 'derivación pendiente' ?><?php if ($partial > 0): ?>; <?= h($partial) ?> <?= $partial === 1 ? 'resultado parcial comprobado' : 'resultados parciales comprobados' ?><?php endif; ?>.<?php if (preg_match('/\.md:([0-9]+)$/', $pending['location'] ?? '', $line)): ?> <span class="muted">MD, línea <?= h($line[1]) ?>.</span><?php endif; ?></li>
+<?php endforeach; ?>
+</ul></div>
+<?php elseif ($project['recommendation']): ?>
+<div class="recommendation"><strong>Siguiente paso</strong><p><?= h($project['recommendation']['primary_action'] ?? '') ?></p><?php if (!empty($project['recommendation']['expected_impact'])): ?><p><?= h($project['recommendation']['expected_impact']) ?></p><?php endif; ?></div>
 <?php endif; ?>
 </section>
 <?php endif; ?>
@@ -499,16 +669,22 @@ $directCategory = $classificationByEvaluator['Prolog directo del MD']['category'
 </section>
 <?php endif; ?>
 <section class="analysis-actions" aria-label="Análisis independientes">
-<div class="analysis-row <?= h(status_class($leanCategory)) ?>"><div class="analysis-label"><strong>1. Lean</strong><span><?= h($project['lean_coverage_label']) ?></span><?php if ($project['translation_pending']): ?><span>Pendiente por limitaciones de traducción de la herramienta; no refuta el documento.</span><?php endif; ?><span>Alcance y condiciones en el informe del evaluador.</span></div><div class="analysis-links"><?php if ($project['lean_md']): ?><a class="primary" href="<?= h($project['lean_md']) ?>">Informe</a><?php elseif ($project['translation_pending'] && $project['translation_json']): ?><a class="primary" href="<?= h($project['translation_json']) ?>">Diagnóstico de traducción</a><?php else: ?><a class="disabled">Sin evaluar</a><?php endif; ?><?php if ($project['lean_json']): ?><a href="<?= h($project['lean_json']) ?>">JSON</a><?= adec_link($project['lean_json'], $project['lean_json_version']) ?><?php endif; ?><?php if ($project['lean_log']): ?><a href="<?= h($project['lean_log']) ?>">Salida</a><?php endif; ?><?php if ($project['lean_source']): ?><a href="<?= h($project['lean_source']) ?>">Lean (.lean)</a><?php endif; ?><?php if ($project['partial_json']): ?><a class="evidence" href="<?= h($project['partial_json']) ?>">Certificado parcial (<?= h($project['partial_certified_count']) ?>)</a><?= adec_link($project['partial_json'], $project['partial_json_version']) ?><?php endif; ?></div></div>
-<div class="analysis-row <?= h(status_class($prologCategory)) ?>"><div class="analysis-label"><strong><?= h('2. ' . $project['prolog_evaluator']) ?></strong><span><?= h($project['prolog_verdict'] ?? 'SIN EVALUAR') ?></span><span><?= h($project['prolog_scope']) ?></span></div><div class="analysis-links"><?php if ($project['prolog_md']): ?><a class="primary" href="<?= h($project['prolog_md']) ?>">Informe</a><?php endif; ?><?php if ($project['prolog_json']): ?><a href="<?= h($project['prolog_json']) ?>">JSON</a><?= adec_link($project['prolog_json'], $project['prolog_json_version']) ?><?php endif; ?><?php if ($project['prolog_log']): ?><a href="<?= h($project['prolog_log']) ?>">Salida</a><?php endif; ?><?php if ($project['prolog_source']): ?><a href="<?= h($project['prolog_source']) ?>">Prolog generado (.pl)</a><?php endif; ?></div></div>
-<div class="analysis-row <?= h(status_class($directCategory)) ?>"><div class="analysis-label"><strong>3. Prolog directo del MD</strong><span><?= h($project['prolog_direct_verdict'] ?? 'SIN EVALUAR') ?></span></div><div class="analysis-links"><?php if ($project['prolog_direct_md']): ?><a class="primary" href="<?= h($project['prolog_direct_md']) ?>">Informe</a><?php endif; ?><?php if ($project['prolog_direct_json']): ?><a href="<?= h($project['prolog_direct_json']) ?>">JSON</a><?= adec_link($project['prolog_direct_json'], $project['prolog_direct_json_version']) ?><?php endif; ?><?php if ($project['prolog_direct_log']): ?><a href="<?= h($project['prolog_direct_log']) ?>">Salida</a><?php endif; ?></div></div>
-<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>4. Auditoría final</strong><span><?= h($project['audit_verdict'] ?? 'SIN EVALUAR') ?></span></div><div class="analysis-links"><?php if ($project['audit_md']): ?><a class="primary" href="<?= h($project['audit_md']) ?>">Informe</a><?php endif; ?><?php if ($project['audit_json']): ?><a href="<?= h($project['audit_json']) ?>">JSON</a><?= adec_link($project['audit_json'], $project['audit_json_version']) ?><?php endif; ?><?php if ($project['audit_log']): ?><a href="<?= h($project['audit_log']) ?>">Salida</a><?php endif; ?></div></div>
+<?php if (!empty($project['scientific_review_notice']['text'])): ?>
+<aside class="body" aria-label="Apertura a la crítica y alcance de las pruebas">
+<h3><?= h($project['scientific_review_notice']['title']) ?></h3>
+<p><?= nl2br(h($project['scientific_review_notice']['text'])) ?></p>
+</aside>
+<?php endif; ?>
+<div class="analysis-row <?= h(status_class($leanCategory)) ?>"><div class="analysis-label"><strong>1. Lean</strong><span><?= h($project['lean_coverage_label']) ?></span><?php if ($project['translation_pending']): ?><span>Pendiente por limitaciones de traducción de la herramienta; no refuta el documento.</span><?php endif; ?><span>Alcance y condiciones en el informe del evaluador.</span></div><div class="analysis-links"><?php if ($project['lean_md']): ?><a class="primary" href="<?= h($project['lean_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['lean_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php elseif ($project['translation_pending'] && $project['translation_json']): ?><a class="primary" href="<?= h($project['translation_json']) ?>">Diagnóstico de traducción</a><?php else: ?><a class="disabled">Sin evaluar</a><?php endif; ?><?php if ($project['lean_json']): ?><a href="<?= h($project['lean_json']) ?>">JSON</a><?= adec_link($project['lean_json'], $project['lean_json_version']) ?><?php endif; ?><?php if ($project['lean_log']): ?><a href="<?= h($project['lean_log']) ?>">Salida</a><?php endif; ?><?php if ($project['lean_source']): ?><a href="<?= h($project['lean_source']) ?>">Lean (.lean)</a><?php endif; ?><?php if ($project['partial_json']): ?><a class="evidence" href="<?= h($project['partial_json']) ?>">Certificado parcial (<?= h($project['partial_certified_count']) ?>)</a><?= adec_link($project['partial_json'], $project['partial_json_version']) ?><?php endif; ?></div></div>
+<div class="analysis-row <?= h(status_class($prologCategory)) ?>"><div class="analysis-label"><strong><?= h('2. ' . $project['prolog_evaluator']) ?></strong><span><?= h($project['prolog_verdict'] ?? 'SIN EVALUAR') ?></span><span><?= h($project['prolog_scope']) ?></span></div><div class="analysis-links"><?php if ($project['prolog_md']): ?><a class="primary" href="<?= h($project['prolog_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['prolog_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php endif; ?><?php if ($project['prolog_json']): ?><a href="<?= h($project['prolog_json']) ?>">JSON</a><?= adec_link($project['prolog_json'], $project['prolog_json_version']) ?><?php endif; ?><?php if ($project['prolog_log']): ?><a href="<?= h($project['prolog_log']) ?>">Salida</a><?php endif; ?><?php if ($project['prolog_source']): ?><a href="<?= h($project['prolog_source']) ?>">Prolog generado (.pl)</a><?php endif; ?></div></div>
+<div class="analysis-row <?= h(status_class($directCategory)) ?>"><div class="analysis-label"><strong>3. Prolog directo del MD</strong><span><?= h($project['prolog_direct_verdict'] ?? 'SIN EVALUAR') ?></span></div><div class="analysis-links"><?php if ($project['prolog_direct_md']): ?><a class="primary" href="<?= h($project['prolog_direct_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['prolog_direct_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php endif; ?><?php if ($project['prolog_direct_json']): ?><a href="<?= h($project['prolog_direct_json']) ?>">JSON</a><?= adec_link($project['prolog_direct_json'], $project['prolog_direct_json_version']) ?><?php endif; ?><?php if ($project['prolog_direct_log']): ?><a href="<?= h($project['prolog_direct_log']) ?>">Salida</a><?php endif; ?></div></div>
+<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>4. Auditoría final</strong><span><?= h($project['audit_verdict'] ?? 'SIN EVALUAR') ?></span></div><div class="analysis-links"><?php if ($project['audit_md']): ?><a class="primary" href="<?= h($project['audit_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['audit_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php endif; ?><?php if ($project['audit_json']): ?><a href="<?= h($project['audit_json']) ?>">JSON</a><?= adec_link($project['audit_json'], $project['audit_json_version']) ?><?php endif; ?><?php if ($project['audit_log']): ?><a href="<?= h($project['audit_log']) ?>">Salida</a><?php endif; ?></div></div>
 <?php foreach ($project['prolog_direct_conditions'] as $condition): ?><p>Condición pendiente del evaluador Prolog: <?= h($condition) ?>. No es una refutación.</p><?php endforeach; ?>
 <?php if ($project['numeric_json']): ?>
-<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>5. Evaluación numérica</strong><span><?= h($project['numeric_status']) ?></span><span><?= h($project['numeric_scope']) ?></span></div><div class="analysis-links"><?php if ($project['numeric_md']): ?><a class="primary" href="<?= h($project['numeric_md']) ?>">Informe</a><?php endif; ?><a href="<?= h($project['numeric_json']) ?>">JSON</a><?php if ($project['numeric_evidence']): ?><a href="<?= h($project['numeric_evidence']) ?>">Datos del ensayo</a><?php endif; ?></div></div>
+<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>5. Evaluación numérica</strong><span><?= h($project['numeric_status']) ?></span><span><?= h($project['numeric_scope']) ?></span></div><div class="analysis-links"><?php if ($project['numeric_md']): ?><a class="primary" href="<?= h($project['numeric_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['numeric_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php endif; ?><a href="<?= h($project['numeric_json']) ?>">JSON</a><?php if ($project['numeric_evidence']): ?><a href="<?= h($project['numeric_evidence']) ?>">Datos del ensayo</a><?php endif; ?></div></div>
 <?php endif; ?>
 <?php if ($project['temporal_json']): ?>
-<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>6. Control temporal de V</strong><span><?= h($project['temporal_status']) ?></span><span><?= h($project['temporal_scope']) ?></span><span>No verifica la dinámica física ni certifica equivalencia con Q.</span></div><div class="analysis-links"><?php if ($project['temporal_md']): ?><a class="primary" href="<?= h($project['temporal_md']) ?>">Informe</a><?php endif; ?><a href="<?= h($project['temporal_json']) ?>">JSON</a></div></div>
+<div class="analysis-row status-inconclusive"><div class="analysis-label"><strong>6. Control temporal de V</strong><span><?= h($project['temporal_status']) ?></span><span><?= h($project['temporal_scope']) ?></span><span>No verifica la dinámica física ni certifica equivalencia con Q.</span></div><div class="analysis-links"><?php if ($project['temporal_md']): ?><a class="primary" href="<?= h($project['temporal_md']) ?>">Informe PDF</a><a href="<?= h(report_reader_url($project['temporal_md'])) ?>" aria-label="Abrir PDF con audiolectura" title="Abrir PDF con audiolectura">🔊</a><?php endif; ?><a href="<?= h($project['temporal_json']) ?>">JSON</a></div></div>
 <?php endif; ?>
 </section>
 <?php endif; ?>

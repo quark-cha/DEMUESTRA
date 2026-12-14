@@ -4,12 +4,16 @@ import io
 import re
 import shutil
 import tempfile
+import sys
 from types import SimpleNamespace
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "publica.py"
+sys.path.insert(0, str(ROOT))
+from PckDemuestra.salida_archivos import enlace_archivo
 
 
 class PublicacionAisladaTests(unittest.TestCase):
@@ -20,7 +24,7 @@ class PublicacionAisladaTests(unittest.TestCase):
         namespace["re"] = re
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(SOURCE), "exec"), namespace)
 
-    def execute_flow(self, pending, failures, results):
+    def execute_flow(self, pending, failures, results, isolated=False):
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         block = next(node for node in ast.walk(tree)
                      if isinstance(node, ast.If) and isinstance(node.test, ast.BinOp)
@@ -29,6 +33,7 @@ class PublicacionAisladaTests(unittest.TestCase):
                          isinstance(t, ast.Name) and t.id == "proyectos_publicables"
                          for t in child.targets) for child in node.body))
         evaluated, uncertified, returned, uploaded, prepared = [], [], [], [], []
+        synchronize_indices = Mock(name="sincronizar_indices_web", return_value=[])
 
         def evaluate(names):
             self.assertEqual(len(names), 1)
@@ -44,13 +49,14 @@ class PublicacionAisladaTests(unittest.TestCase):
 
         ns = {
             "TEST": 64, "LOCAL_ONLY": False, "errores_derivados": [],
-            "seleccion_aislada": False,
+            "seleccion_aislada": isolated,
             "fallos_traduccion": failures, "proyectos_pendientes_ejecucion": pending,
             "_proyectos_publicables_web": lambda: list(pending),
             "preparar_demostraciones_web": lambda names, sin_evaluacion: prepared.append(
                 (list(names), set(sin_evaluacion))),
             "MARKDOWNS_DEMOSTRACIONES_WEB_PREPARADOS": {},
             "_index_proyectos_web": lambda: None,
+            "sincronizar_indices_web": synchronize_indices,
             "evaluar_formalizaciones_proyectos": evaluate,
             "evaluar_prolog_md_directo": lambda name: False,
             "evaluar_prolog_json_inicial": lambda name: False,
@@ -67,7 +73,17 @@ class PublicacionAisladaTests(unittest.TestCase):
         for name in pending:
             self.assertIn(ROOT / "Proyectos" / name, uploaded)
         self.assertEqual(prepared, [(pending, set(failures))])
+        synchronize_indices.assert_called_once_with(pending)
+        self.uploaded_destinations = uploaded
         return ns["cerrado"], evaluated, uncertified, returned
+
+    def test_isolated_web_update_does_not_upload_root_files(self):
+        self.execute_flow(["Actual"], {}, {"Actual":False}, isolated=True)
+        # Se actualiza el indice comun de proyectos y la ficha seleccionada;
+        # no se suben los documentos ni PDF de la raiz.
+        self.assertEqual(self.uploaded_destinations, [ROOT / "web-base", ROOT / "Proyectos", ROOT / "Proyectos" / "Actual"])
+        self.assertNotIn("./pdfs", self.uploaded_destinations)
+        self.assertNotIn("./", self.uploaded_destinations)
 
     def test_translation_failure_does_not_degrade_success(self):
         self.assertEqual(self.execute_flow(["A", "B"], {"B": {}}, {"A": True}),
@@ -93,7 +109,7 @@ class PublicacionAisladaTests(unittest.TestCase):
     def test_empty_queue(self):
         self.assertEqual(self.execute_flow([], {}, {}), (True, [], [], []))
 
-    def test_force_only_selected_project_and_reset(self):
+    def test_current_generation_is_never_skipped_and_force_flag_resets(self):
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                         and node.name == "_proyectos_pendientes_web")
@@ -106,16 +122,15 @@ class PublicacionAisladaTests(unittest.TestCase):
         }
         self.load_force_functions(ns)
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), ns)
+        # Regla del autor: un resultado anterior no omite la generacion actual.
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(ns[function.name](), [])
-            forced.add("Documento_B")
-            self.assertEqual(ns[function.name](), ["Documento_B"])
-            forced.clear()
-            self.assertEqual(ns[function.name](), [])
-            forced.add("Carpeta_B")
-            self.assertEqual(ns[function.name](), ["Documento_B"])
-            forced.clear()
-            self.assertEqual(ns[function.name](), [])
+            for flag in (None, "Documento_B", None, "Carpeta_B", None):
+                forced.clear()
+                if flag:
+                    forced.add(flag)
+                self.assertEqual(ns[function.name](), ["Circuito_A", "Documento_B"])
+                self.assertEqual(ns["_proyecto_forzado"]("Documento_B"), flag is not None)
+                self.assertFalse(ns["_proyecto_forzado"]("Circuito_A"))
 
     def test_force_propagates_only_to_selected_document(self):
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
@@ -178,6 +193,18 @@ class PublicacionAisladaTests(unittest.TestCase):
         self.assertFalse(selected("ES_123_Fuente"))
         self.assertFalse(ns["_forzado_todos"]())
 
+    def generate_current_json_fixture(self, root):
+        # El transporte recibe una salida producida por la API de PUBLICAR,
+        # con fuente seleccionable y procedencia; no se simula una prueba.
+        sys.path.insert(0, str(ROOT / "vendor/PUBLICAR"))
+        from PackPublica.documento import Documento
+        from PackPublica.md import Md
+        from PackPublica.json import Json
+        source = root / "Documento.md"
+        source.write_text("# ES_1: Documento de transporte\n", encoding="utf-8")
+        with patch.object(Json, "_generar", return_value="{}"), patch("PackPublica.base.get_logger"):
+            Md(Documento(source)).json().save(root / "json/Documento.json")
+
     def test_editorial_preparation_does_not_require_or_move_formal_files(self):
         tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
         function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
@@ -188,10 +215,10 @@ class PublicacionAisladaTests(unittest.TestCase):
             project.mkdir(parents=True)
             (root / "json").mkdir()
             (root / "lean").mkdir()
-            (root / "json" / "Documento.json").write_text("{}", encoding="utf-8")
+            self.generate_current_json_fixture(root)
             historical = root / "lean" / "Documento.lean"
             historical.write_text("-- historical", encoding="utf-8")
-            ns = {"PROJECT_ROOT": root, "shutil": shutil}
+            ns = {"PROJECT_ROOT": root, "shutil": shutil, "enlace_archivo": enlace_archivo}
             exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), ns)
             with contextlib.redirect_stdout(io.StringIO()):
                 moved = ns[function.name]("Documento", project, incluir_formales=False)
@@ -209,8 +236,8 @@ class PublicacionAisladaTests(unittest.TestCase):
             project = root / "Proyectos" / "Documento"
             project.mkdir(parents=True)
             (root / "json").mkdir()
-            (root / "json" / "Documento.json").write_text("{}", encoding="utf-8")
-            ns = {"PROJECT_ROOT": root, "shutil": shutil}
+            self.generate_current_json_fixture(root)
+            ns = {"PROJECT_ROOT": root, "shutil": shutil, "enlace_archivo": enlace_archivo}
             exec(compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), "exec"), ns)
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(FileNotFoundError):
                 ns[function.name]("Documento", project)

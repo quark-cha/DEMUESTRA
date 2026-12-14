@@ -52,7 +52,7 @@ class FamiliasLigadasTests(unittest.TestCase):
 
     def test_es46_executable_code_matches_frozen_reference(self):
         old = load_vendor("_familias_antes", ROOT / "documentacion/ES_46_RV6/no_regresion/vendor")
-        source = ROOT / "Proyectos/ES_46_RV6/ES_46_RV6.md"
+        source = ROOT / "documentacion/ES_46_RV6/no_regresion/fuentes/ES_46_RV6.md"
         original = source.read_bytes()
         code = []
         for vendor in (old, pack):

@@ -1,4 +1,6 @@
+from .logging import detail_print as print
 from pathlib import Path
+from os.path import relpath
 import json
 import re
 import urllib.request
@@ -7,6 +9,9 @@ import logging
 
 from .documento import Documento
 from .md import Md
+from .incremental import BuildState
+from .logging import document_operation, get_logger, file_link
+from .trace import ProgressBar
 
 
 class _FiltroBibtexOnline(logging.Filter):
@@ -46,6 +51,8 @@ class Libro(Documento):
     - .bib: bibliografía (se procesa con bibtexparser)
     - .sdi: índice alfabético
     """
+
+    primary_md_only = True
 
     def _procesar_bibliografia(self, base: Path) -> str:
         """
@@ -339,9 +346,19 @@ class Libro(Documento):
         md_dir = Path("articulos/md")
         md_dir.mkdir(parents=True, exist_ok=True)
 
+        # El artículo cambia de carpeta: sus imágenes siguen en el img del libro.
+        # Ajustar el Markdown antes de calcular huellas y convertir; no duplicar imágenes.
+        image_prefix = Path(relpath(self.md.resolve().parent / "img", md_dir.resolve())).as_posix() + "/"
+        contenido_final = re.sub(
+            r"(!\[(?:\\.|[^\]\\])*\]\(\s*<?)(?:\./)?img/",
+            lambda match: match.group(1) + image_prefix,
+            contenido_final,
+        )
+
         # 3. Guardar el archivo .md en disco
         md_path = md_dir / f"{nombre}.md"
-        md_path.write_text(contenido_final, encoding='utf-8')
+        if not md_path.is_file() or md_path.read_text(encoding='utf-8') != contenido_final:
+            md_path.write_text(contenido_final, encoding='utf-8')
 
         # 4. Crear un objeto Documento ficticio que apunte a ese archivo real
         class Ficticio:
@@ -354,15 +371,17 @@ class Libro(Documento):
 
         doc_ficticio = Ficticio(md_path)
         md_obj = Md(doc_ficticio)
+        # Esta ruta solo se abre para un principal nuevo, cambiado o incompleto.
+        md_obj.forzado = True
 
         # 5. Generar HTML (si falla, no continuar)
         try:
-            html_obj = md_obj.html()
+            html_obj = md_obj.html(destino=Path("articulos/htmls") / (nombre + ".html"))
             html_obj.carpeta_salida = "articulos/htmls"
             html_obj.save()
         except Exception as e:
             print(f"   ❌ Error al generar HTML para {nombre}: {e}")
-            return  # No continuar con los demás formatos
+            raise  # No marcar el libro como terminado si falla un formato
 
         # 6. Generar PDF a partir del HTML
         try:
@@ -371,6 +390,7 @@ class Libro(Documento):
             pdf_obj.save()
         except Exception as e:
             print(f"   ❌ Error al generar PDF para {nombre}: {e}")
+            raise
 
         # 7. Generar DOCX
         try:
@@ -379,11 +399,9 @@ class Libro(Documento):
             docx_obj.save()
         except Exception as e:
             print(f"   ❌ Error al generar DOCX para {nombre}: {e}")
+            raise
 
         # 8. (Opcional) Añadir el objeto Md a la lista para seguimiento
-        lista_articulos.append(md_obj)
-        
-
         lista_articulos.append(md_obj)
 
     # ------------------------------------------------------------
@@ -427,6 +445,37 @@ class Libro(Documento):
     # ------------------------------------------------------------
     #  GENERACIÓN DE ARTÍCULOS CON ABSTRACTS MULTILINGÜE (CORREGIDA)
     # ------------------------------------------------------------
+    @staticmethod
+    def _articulos_terminados(state, receipt, signature, force=False):
+        # El MD principal decide. No volver a validar ni generar cada artículo.
+        if not state.current(receipt, signature, force):
+            return None
+        try:
+            outputs = json.loads(receipt.read_text(encoding='utf-8'))['outputs']
+            if not isinstance(outputs, list) or not outputs:
+                return None
+            return [Path(item['path']) for item in outputs]
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def trabajo_vigente(self, page_size='6x9'):
+        """Libro y artículos terminados para los bytes actuales del principal."""
+        state = BuildState(self.md, primary_only=True)
+        signature = state.signature('ArticulosLibro', {
+            'output_dir': str(Path('articulos').resolve()), 'abstract_lang': None,
+            'page_size': page_size})
+        receipt = state.path.with_name(state.path.stem + '.articulos.json')
+        if self._articulos_terminados(state, receipt, signature) is None:
+            return False
+        data = state._read()
+        if data.get('source_signature') != state.source_hash:
+            return False
+        recorded = {str(Path(path).resolve()).casefold() for path in data['outputs']}
+        return all(str((Path(folder) / (self.md.stem + extension)).resolve()).casefold() in recorded
+                   for folder, extension in [('htmls', '.html'), ('pdfs', '.pdf'),
+                                             ('docxs', '.docx'), ('odts', '.odt')])
+
+    @document_operation
     def generar_articulos_individuales(self, output_dir="articulos",
                                        abstract_lang=None,
                                        page_size="6x9"):
@@ -441,6 +490,16 @@ class Libro(Documento):
         - Artículo en ES → solo abstract en ES
         - Artículo en EN → solo abstract en FR (para pruebas)
         """
+        state = BuildState(self.md, primary_only=True)
+        signature = state.signature('ArticulosLibro', {'output_dir': str(Path(output_dir).resolve()),
+                                                       'abstract_lang': abstract_lang, 'page_size': page_size})
+        receipt = state.path.with_name(state.path.stem + '.articulos.json')
+        existing = self._articulos_terminados(state, receipt, signature,
+                                             getattr(self, '_publicar_forzado', False))
+        if existing is not None:
+            get_logger().info('Libro terminado, artículos incluidos en el MD principal sin cambios: %s', self.md)
+            return [Md(Documento(path)) for path in existing if path.suffix == '.md']
+
         # Mapeo de idiomas de abstract permitidos por idioma del artículo
         ABSTRACT_PERMITIDOS = {
             'FR': ['FR'],   # Artículo en FR → solo abstract en FR
@@ -524,13 +583,15 @@ class Libro(Documento):
 
         articulos_generados = []
 
-        for cab, contenido in arts:
+        progress = ProgressBar(f'📚 {file_link(self.md)} · secciones', len(arts))
+        for cab, contenido in progress.track(arts, label=lambda item: (re.match(r'^#\s*([A-Z]{2}_\d+)', item[0]).group(1) if re.match(r'^#\s*([A-Z]{2}_\d+)', item[0]) else '')):
             # Extraer código base (ej. ES_33) y número
             m_base = re.match(r'^#\s*([A-Z]{2}_(\d+))', cab)
             if not m_base:
                 print(f"⚠️ Encabezado sin código base: {cab[:50]}... (se omite)")
                 continue
-            codigo_base = m_base.group(1)  # ej. "ES_33"
+            # La salida pertenece al idioma del libro, aunque un encabezado arrastre ES_.
+            codigo_base = f'{idioma_libro.upper()}_{m_base.group(2)}'
             num = m_base.group(2)          # ej. "33"
 
             # Extraer idioma del artículo (ej. 'ES' de 'ES_33')
@@ -575,6 +636,13 @@ class Libro(Documento):
                 self._generar_articulo_unico(cab, contenido, nombre_completo, abstract_texto, page_size, articulos_generados)
 
         print(f"✅ Generados {len(articulos_generados)} artículos")
+        targets=[]
+        for article in articulos_generados:
+            name=article.fichero.stem
+            targets.extend(Path(folder)/(name+extension) for folder,extension in (
+                ('articulos/md','.md'),('articulos/htmls','.html'),('articulos/pdfs','.pdf'),
+                ('articulos/docxs','.docx'),('articulos/odts','.odt')))
+        state.remember_group(receipt, signature, targets)
         return articulos_generados
 
     def __str__(self):
